@@ -22,4 +22,4 @@ Run the following command on your destination server and select option **`1`**:
 
 ```bash
 
-bash <(curl -Ls [https://raw.githubusercontent.com/cidrflow/SpoofIPChecker/main/sipcheck.sh](https://raw.githubusercontent.com/cidrflow/SpoofIPChecker/main/sipcheck.sh))
+bash <(curl -Ls https://raw.githubusercontent.com/cidrflow/SpoofIPChecker/main/sipcheck.sh)
