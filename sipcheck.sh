@@ -1,11 +1,11 @@
 #!/bin/bash
 
 # ==============================================================================
-#  SpoofIPChecker v0.0.8 - Multi-Protocol (UDP/ICMP/TCP) uRPF & Spoof Scanner
+#  SpoofIPChecker v0.0.9 - Auto Multi-Protocol (UDP/ICMP/TCP) uRPF Scanner
 #  Repository: github.com/cidrflow/SpoofIPChecker
 # ==============================================================================
 
-VERSION="0.0.8"
+VERSION="0.0.9"
 APP_DIR="/root/SpoofIPChecker"
 SCRIPT_PATH="${APP_DIR}/sipcheck.sh"
 BIN_LINK="/usr/local/bin/sipcheck"
@@ -48,7 +48,6 @@ fi
 
 mkdir -p "$APP_DIR"
 
-# Cleanup legacy web service if present
 if systemctl list-unit-files | grep -q "sipcheck-web.service"; then
     systemctl disable --now sipcheck-web.service >/dev/null 2>&1
     rm -f /etc/systemd/system/sipcheck-web.service "${APP_DIR}/sipcheck-web.py"
@@ -90,7 +89,7 @@ get_network_info() {
 print_banner() {
     clear
     print_ascii_logo
-    echo -e " ${WHITE}${BOLD}SpoofIPChecker v${VERSION}${NC} ${GRAY}|${NC} ${CYAN}Multi-Protocol (UDP / ICMP / TCP)${NC}"
+    echo -e " ${WHITE}${BOLD}SpoofIPChecker v${VERSION}${NC} ${GRAY}|${NC} ${CYAN}Auto Multi-Protocol (UDP / ICMP / TCP)${NC}"
     get_network_info
     if systemctl is-active --quiet sipcheck-reflector.service 2>/dev/null; then
         SVC_STATUS="${GREEN}Multi-Proto Reflector Armed${NC}"
@@ -238,14 +237,16 @@ EOF
 
 select_protocol() {
     echo -e "\n${CYAN}[i] Select Spoofing Transport Protocol:${NC}"
-    echo -e "    ${GREEN}1)${NC} ${WHITE}UDP${NC}      ${GRAY}- Standard & Fastest (Default)${NC}"
-    echo -e "    ${YELLOW}2)${NC} ${WHITE}ICMP${NC}     ${GRAY}- Ping Echo Tunnel (Bypasses strict UDP drops)${NC}"
-    echo -e "    ${CYAN}3)${NC} ${WHITE}TCP SYN${NC}  ${GRAY}- Raw TCP Packet (Bypasses UDP & ICMP blocks)${NC}"
-    read -p "Choose protocol [1-3, Default: 1]: " P_CHOICE
+    echo -e "    ${GREEN}1)${NC} ${WHITE}AUTO${NC}     ${GRAY}- Auto-Probe & Test All Protocols (Default)${NC}"
+    echo -e "    ${CYAN}2)${NC} ${WHITE}UDP${NC}      ${GRAY}- Standard & Fastest${NC}"
+    echo -e "    ${YELLOW}3)${NC} ${WHITE}ICMP${NC}     ${GRAY}- Ping Echo Tunnel (Bypasses strict UDP drops)${NC}"
+    echo -e "    ${BLUE}4)${NC} ${WHITE}TCP SYN${NC}  ${GRAY}- Raw TCP Packet (Bypasses UDP & ICMP blocks)${NC}"
+    read -p "Choose protocol [1-4, Default: 1]: " P_CHOICE
     case "$P_CHOICE" in
-        2) SCAN_PROTO="ICMP" ;;
-        3) SCAN_PROTO="TCP" ;;
-        *) SCAN_PROTO="UDP" ;;
+        2) SCAN_PROTO="UDP" ;;
+        3) SCAN_PROTO="ICMP" ;;
+        4) SCAN_PROTO="TCP" ;;
+        *) SCAN_PROTO="AUTO" ;;
     esac
 }
 
@@ -320,6 +321,7 @@ run_burst_stability() {
     local OUT_TXT="${APP_DIR}/valid_spoof_ips.txt"
     local GOLD_TXT="${APP_DIR}/GOLD-IP.txt"
     local GOLD_CSV="${APP_DIR}/GOLD-IP_inline.txt"
+    local ACTIVE_PROTO_FILE="${APP_DIR}/.active_proto"
 
     if [[ ! -s "$OUT_TXT" ]]; then
         echo -e "${RED}[✘] No clean spoof IPs found in $OUT_TXT. Run a scan first.${NC}"
@@ -332,9 +334,14 @@ run_burst_stability() {
         B_PORT="$DEST_PORT"
         B_TOKEN="$SECRET_TOKEN"
     fi
-    if [[ -z "$B_PROTO" ]]; then
-        select_protocol
-        B_PROTO="$SCAN_PROTO"
+
+    if [[ "$B_PROTO" == "AUTO" || -z "$B_PROTO" ]]; then
+        if [[ -f "$ACTIVE_PROTO_FILE" ]]; then
+            B_PROTO=$(cat "$ACTIVE_PROTO_FILE")
+        else
+            select_protocol
+            B_PROTO="$SCAN_PROTO"
+        fi
     fi
 
     if [[ -z "$B_IP" ]]; then
@@ -507,7 +514,7 @@ run_scanner() {
         read -p "Enter Target /24 Subnet to Scan (e.g. 1.2.3.0/24): " CUSTOM_SUBNET
     fi
 
-    SCAN_PROTO=${SCAN_PROTO:-UDP}
+    SCAN_PROTO=${SCAN_PROTO:-AUTO}
 
     if [[ -n "$CUSTOM_SUBNET" ]]; then
         SCAN_SUBNET=$(echo "$CUSTOM_SUBNET" | cut -d. -f1-3)
@@ -517,14 +524,15 @@ run_scanner() {
 
     OUT_TXT="${APP_DIR}/valid_spoof_ips.txt"
     OUT_CSV="${APP_DIR}/valid_spoof_ips_inline.txt"
+    ACTIVE_PROTO_FILE="${APP_DIR}/.active_proto"
 
     echo -e "\n${CYAN}┌──────────────────────────────────────────────────────────────┐${NC}"
-    echo -e "${CYAN}│${NC} ${WHITE}Source IP :${NC} ${GREEN}$MY_IP${NC}   ${WHITE}Protocol:${NC} ${YELLOW}$SCAN_PROTO${NC}"
+    echo -e "${CYAN}│${NC} ${WHITE}Source IP :${NC} ${GREEN}$MY_IP${NC}   ${WHITE}Protocol Mode:${NC} ${YELLOW}$SCAN_PROTO${NC}"
     echo -e "${CYAN}│${NC} ${WHITE}Scan Range:${NC} ${GREEN}${SCAN_SUBNET}.1 - ${SCAN_SUBNET}.254${NC}"
     echo -e "${CYAN}│${NC} ${WHITE}Target    :${NC} ${GREEN}$DEST_IP:$DEST_PORT (Token: $SECRET_TOKEN)${NC}"
     echo -e "${CYAN}└──────────────────────────────────────────────────────────────┘${NC}\n"
 
-    python3 - "$DEST_IP" "$DEST_PORT" "$MY_IP" "$SCAN_SUBNET" "$SECRET_TOKEN" "$SCAN_PROTO" "$OUT_TXT" "$OUT_CSV" << 'EOF'
+    python3 - "$DEST_IP" "$DEST_PORT" "$MY_IP" "$SCAN_SUBNET" "$SECRET_TOKEN" "$SCAN_PROTO" "$OUT_TXT" "$OUT_CSV" "$ACTIVE_PROTO_FILE" << 'EOF'
 import socket, struct, time, threading, sys
 
 dest_ip = sys.argv[1]
@@ -532,9 +540,10 @@ dest_port = int(sys.argv[2])
 my_ip = sys.argv[3]
 subnet = sys.argv[4]
 token = sys.argv[5]
-proto = sys.argv[6]
+req_proto = sys.argv[6]
 out_txt = sys.argv[7]
 out_csv = sys.argv[8]
+active_proto_file = sys.argv[9]
 
 valid_ips = set()
 done = False
@@ -562,18 +571,18 @@ def checksum(msg):
     s += (s >> 16)
     return ~s & 0xffff
 
-def build_packet(src_ip, payload):
+def build_packet(src_ip, payload, use_proto):
     src_addr = socket.inet_aton(src_ip)
     dst_addr = socket.inet_aton(dest_ip)
     ip_ihl_ver = (4 << 4) + 5
 
-    if proto == 'ICMP':
+    if use_proto == 'ICMP':
         icmp_hdr = struct.pack('!BBHHH', 8, 0, 0, 12345, 1)
         icmp_chk = checksum(icmp_hdr + payload)
         icmp_hdr = struct.pack('!BBHHH', 8, 0, icmp_chk, 12345, 1)
         l4_data = icmp_hdr + payload
         ip_proto = socket.IPPROTO_ICMP
-    elif proto == 'TCP':
+    elif use_proto == 'TCP':
         tcp_len = 20 + len(payload)
         tcp_hdr = struct.pack('!HHLLBBHHH', local_port, dest_port, 1000, 0, (5 << 4), 2, 65535, 0, 0)
         pseudo = struct.pack('!4s4sBBH', src_addr, dst_addr, 0, socket.IPPROTO_TCP, tcp_len)
@@ -592,41 +601,65 @@ def build_packet(src_ip, payload):
     ip_hdr = struct.pack('!BBHHHBBH4s4s', ip_ihl_ver, 0, ip_tot_len, 54321, 0, 64, ip_proto, ip_chk, src_addr, dst_addr)
     return ip_hdr + l4_data
 
-def send_spoof(src_ip):
-    try:
-        payload = f'SIP:{token}:{src_ip}:{my_ip}:{local_port}'.encode()
-        raw.sendto(build_packet(src_ip, payload), (dest_ip, 0))
-    except Exception:
-        pass
+def probe_protocol(test_proto):
+    rx.settimeout(1.5)
+    for _ in range(2):
+        try:
+            hs_payload = f'SIP:{token}:HANDSHAKE:{my_ip}:{local_port}'.encode()
+            raw.sendto(build_packet(my_ip, hs_payload, test_proto), (dest_ip, 0))
+            data, _ = rx.recvfrom(1024)
+            if data == b'OK:HANDSHAKE':
+                return True
+        except socket.timeout:
+            pass
+    return False
 
-sys.stdout.write(f'\033[0;90m[*] Handshaking via [{proto}] with Foreign Reflector... \033[0m')
-sys.stdout.flush()
-rx.settimeout(2.5)
-connected = False
-for _ in range(3):
-    try:
-        send_spoof('HANDSHAKE_PROBE')
-        hs_payload = f'SIP:{token}:HANDSHAKE:{my_ip}:{local_port}'.encode()
-        raw.sendto(build_packet(my_ip, hs_payload), (dest_ip, 0))
-        data, _ = rx.recvfrom(1024)
-        if data == b'OK:HANDSHAKE':
-            connected = True
-            break
-    except socket.timeout:
-        pass
+selected_proto = None
+open_protos = []
 
-if not connected:
-    print('\033[0;31mFAILED!\033[0m')
-    print(f'\n\033[0;31m[✘] Cannot reach or authenticate with {dest_ip}:{dest_port} via {proto}!\033[0m')
+if req_proto == 'AUTO':
+    print('\033[1;33m[*] AUTO Mode: Probing all transport protocols (UDP, ICMP, TCP)...\033[0m')
+    for p_name in ['UDP', 'ICMP', 'TCP']:
+        sys.stdout.write(f'    -> Testing {p_name:<5} ... ')
+        sys.stdout.flush()
+        if probe_protocol(p_name):
+            print('\033[0;32mOPEN\033[0m')
+            open_protos.append(p_name)
+            if selected_proto is None:
+                selected_proto = p_name
+        else:
+            print('\033[0;31mBLOCKED / DROPPED\033[0m')
+    if selected_proto:
+        print(f'\n\033[0;32m[✓] Auto-Selected Active Protocol: {selected_proto}\033[0m (Working: {", ".join(open_protos)})\n')
+else:
+    sys.stdout.write(f'\033[0;90m[*] Handshaking via [{req_proto}] with Foreign Reflector... \033[0m')
+    sys.stdout.flush()
+    if probe_protocol(req_proto):
+        selected_proto = req_proto
+        open_protos.append(req_proto)
+        print('\033[0;32mCONNECTED!\033[0m\n')
+    else:
+        print('\033[0;31mFAILED!\033[0m')
+
+if not selected_proto:
+    print(f'\n\033[0;31m[✘] Cannot reach or authenticate with {dest_ip}:{dest_port} on any tested protocol!\033[0m')
     print('\033[1;33m[!] Checklist to fix:\033[0m')
     print(f'    1. Run sipcheck on {dest_ip} and select Option 1 (port {dest_port}).')
     print(f'    2. Verify Secret Token matches ({token}).')
-    print(f'    3. If UDP is dropped by ISP, try Protocol 2 (ICMP) or 3 (TCP SYN).')
+    print(f'    3. Allow port {dest_port} (UDP/TCP) & ICMP in Foreign Server cloud panel.')
     rx.close()
     raw.close()
     sys.exit(1)
 
-print('\033[0;32mCONNECTED!\033[0m\n')
+with open(active_proto_file, 'w') as f:
+    f.write(selected_proto)
+
+def send_spoof(src_ip):
+    try:
+        payload = f'SIP:{token}:{src_ip}:{my_ip}:{local_port}'.encode()
+        raw.sendto(build_packet(src_ip, payload, selected_proto), (dest_ip, 0))
+    except Exception:
+        pass
 
 def listener():
     rx.settimeout(0.3)
@@ -644,14 +677,14 @@ def listener():
 t = threading.Thread(target=listener, daemon=True)
 t.start()
 
-print(f'\033[1;33m[1/3] Probing uRPF boundaries via [{proto}] (Global & National IPs)...\033[0m')
+print(f'\033[1;33m[1/3] Probing uRPF boundaries via [{selected_proto}] (Global & National IPs)...\033[0m')
 probes = ['1.1.1.1', '8.8.8.8', '2.144.10.10', '5.52.10.10']
 for p in probes:
     send_spoof(p)
     time.sleep(0.01)
 
 for rnd in (1, 2):
-    print(f'\033[1;33m[{rnd+1}/3] Sweeping {subnet}.0/24 via [{proto}] (Pass {rnd}/2)...\033[0m')
+    print(f'\033[1;33m[{rnd+1}/3] Sweeping {subnet}.0/24 via [{selected_proto}] (Pass {rnd}/2)...\033[0m')
     for i in range(1, 255):
         src = f'{subnet}.{i}'
         if src == my_ip:
@@ -690,7 +723,7 @@ else:
     print('\033[0;32m║\033[0m \033[0;31m[✘] STATUS: LOCKED (Strict uRPF Enabled on Datacenter)      \033[0;32m║\033[0m')
 print('\033[0;32m╚══════════════════════════════════════════════════════════════╝\033[0m')
 
-print(f' \033[1;37mProtocol Used        :\033[0m \033[1;33m{proto}\033[0m')
+print(f' \033[1;37mActive Protocol      :\033[0m \033[1;33m{selected_proto}\033[0m (Open: {", ".join(open_protos)})')
 print(f' \033[1;37mValid Spoof IPs Found:\033[0m \033[0;32m{len(sorted_ips)}\033[0m')
 print(f' \033[1;37mAll Valid IPs File   :\033[0m \033[0;36m{out_txt}\033[0m')
 print(f' \033[1;37mAll Valid Inline File:\033[0m \033[0;36m{out_csv}\033[0m')
@@ -724,7 +757,7 @@ if [[ $# -gt 0 ]]; then
     DEST_PORT="19999"
     SECRET_TOKEN="NONE"
     CUSTOM_SUBNET=""
-    SCAN_PROTO="UDP"
+    SCAN_PROTO="AUTO"
     while [[ $# -gt 0 ]]; do
         case "$1" in
             --scan) DEST_IP="$2"; shift 2 ;;
@@ -733,7 +766,7 @@ if [[ $# -gt 0 ]]; then
             --token) SECRET_TOKEN="$2"; shift 2 ;;
             --proto) SCAN_PROTO=$(echo "$2" | tr '[:lower:]' '[:upper:]'); shift 2 ;;
             --help|-h)
-                echo "Usage: sipcheck --scan <FOREIGN_IP> [--port 19999] [--proto UDP|ICMP|TCP] [--subnet 1.2.3.0/24] [--token SECRET]"
+                echo "Usage: sipcheck --scan <FOREIGN_IP> [--port 19999] [--proto AUTO|UDP|ICMP|TCP] [--subnet 1.2.3.0/24] [--token SECRET]"
                 exit 0
                 ;;
             *) echo -e "${RED}[✘] Unknown flag: $1${NC}"; exit 1 ;;
@@ -750,7 +783,7 @@ fi
 while true; do
     print_banner
     echo -e "  ${GREEN}1)${NC} ${WHITE}Foreign Server${NC}  ${GRAY}- Arm Multi-Protocol Reflector (UDP/ICMP/TCP)${NC}"
-    echo -e "  ${CYAN}2)${NC} ${WHITE}Iran Server${NC}     ${GRAY}- Multi-Proto Scan, Audit & Save GOLD-IP${NC}"
+    echo -e "  ${CYAN}2)${NC} ${WHITE}Iran Server${NC}     ${GRAY}- Auto Multi-Proto Scan & Save GOLD-IP${NC}"
     echo -e "  ${BLUE}3)${NC} ${WHITE}Audit & GOLD-IP${NC} ${GRAY}- Re-Audit Saved IPs & Rebuild GOLD-IP File${NC}"
     echo -e "  ${YELLOW}4)${NC} ${WHITE}Update Tool${NC}     ${GRAY}- Pull Latest Version from GitHub${NC}"
     echo -e "  ${RED}5)${NC} ${WHITE}Uninstall${NC}       ${GRAY}- Stop Services & Remove Tool Folder${NC}"
