@@ -1,11 +1,11 @@
 #!/bin/bash
 
 # ==============================================================================
-#  SpoofIPChecker v0.1.0 - Asymmetric Multi-Protocol uRPF & Spoof Scanner
+#  SpoofIPChecker v0.1.2 - Asymmetric Multi-Protocol uRPF & Spoof Scanner
 #  Repository: github.com/cidrflow/SpoofIPChecker
 # ==============================================================================
 
-VERSION="0.1.0"
+VERSION="0.1.2"
 APP_DIR="/root/SpoofIPChecker"
 SCRIPT_PATH="${APP_DIR}/sipcheck.sh"
 BIN_LINK="/usr/local/bin/sipcheck"
@@ -157,32 +157,35 @@ def checksum(msg):
     return ~s & 0xffff
 
 def send_custom_reply(iran_ip, reply_port, ret_proto, reply_bytes):
-    if ret_proto == "ICMP":
-        src_addr = socket.inet_aton(MY_FOREIGN_IP)
-        dst_addr = socket.inet_aton(iran_ip)
-        icmp_hdr = struct.pack('!BBHHH', 0, 0, 0, 54321, 1)
-        icmp_chk = checksum(icmp_hdr + reply_bytes)
-        icmp_hdr = struct.pack('!BBHHH', 0, 0, icmp_chk, 54321, 1)
-        l4 = icmp_hdr + reply_bytes
-        ip_hdr = struct.pack('!BBHHHBBH4s4s', (4 << 4) + 5, 0, 20 + len(l4), 11223, 0, 64, socket.IPPROTO_ICMP, 0, src_addr, dst_addr)
-        ip_chk = checksum(ip_hdr)
-        ip_hdr = struct.pack('!BBHHHBBH4s4s', (4 << 4) + 5, 0, 20 + len(l4), 11223, 0, 64, socket.IPPROTO_ICMP, ip_chk, src_addr, dst_addr)
-        raw_reply_sock.sendto(ip_hdr + l4, (iran_ip, 0))
-    elif ret_proto == "TCP":
-        src_addr = socket.inet_aton(MY_FOREIGN_IP)
-        dst_addr = socket.inet_aton(iran_ip)
-        tcp_len = 20 + len(reply_bytes)
-        tcp_hdr = struct.pack('!HHLLBBHHH', port, reply_port, 2000, 1001, (5 << 4), 18, 65535, 0, 0)
-        pseudo = struct.pack('!4s4sBBH', src_addr, dst_addr, 0, socket.IPPROTO_TCP, tcp_len)
-        tcp_chk = checksum(pseudo + tcp_hdr + reply_bytes)
-        tcp_hdr = struct.pack('!HHLLBBHHH', port, reply_port, 2000, 1001, (5 << 4), 18, 65535, tcp_chk, 0)
-        l4 = tcp_hdr + reply_bytes
-        ip_hdr = struct.pack('!BBHHHBBH4s4s', (4 << 4) + 5, 0, 20 + len(l4), 11223, 0, 64, socket.IPPROTO_TCP, 0, src_addr, dst_addr)
-        ip_chk = checksum(ip_hdr)
-        ip_hdr = struct.pack('!BBHHHBBH4s4s', (4 << 4) + 5, 0, 20 + len(l4), 11223, 0, 64, socket.IPPROTO_TCP, ip_chk, src_addr, dst_addr)
-        raw_reply_sock.sendto(ip_hdr + l4, (iran_ip, 0))
-    else:
-        udp_reply_sock.sendto(reply_bytes, (iran_ip, reply_port))
+    try:
+        if ret_proto == "ICMP":
+            src_addr = socket.inet_aton(MY_FOREIGN_IP)
+            dst_addr = socket.inet_aton(iran_ip)
+            icmp_hdr = struct.pack('!BBHHH', 0, 0, 0, 54321, 1)
+            icmp_chk = checksum(icmp_hdr + reply_bytes)
+            icmp_hdr = struct.pack('!BBHHH', 0, 0, icmp_chk, 54321, 1)
+            l4 = icmp_hdr + reply_bytes
+            ip_hdr = struct.pack('!BBHHHBBH4s4s', (4 << 4) + 5, 0, 20 + len(l4), 11223, 0, 64, socket.IPPROTO_ICMP, 0, src_addr, dst_addr)
+            ip_chk = checksum(ip_hdr)
+            ip_hdr = struct.pack('!BBHHHBBH4s4s', (4 << 4) + 5, 0, 20 + len(l4), 11223, 0, 64, socket.IPPROTO_ICMP, ip_chk, src_addr, dst_addr)
+            raw_reply_sock.sendto(ip_hdr + l4, (iran_ip, 0))
+        elif ret_proto == "TCP":
+            src_addr = socket.inet_aton(MY_FOREIGN_IP)
+            dst_addr = socket.inet_aton(iran_ip)
+            tcp_len = 20 + len(reply_bytes)
+            tcp_hdr = struct.pack('!HHLLBBHHH', port, reply_port, 2000, 1001, (5 << 4), 24, 65535, 0, 0)
+            pseudo = struct.pack('!4s4sBBH', src_addr, dst_addr, 0, socket.IPPROTO_TCP, tcp_len)
+            tcp_chk = checksum(pseudo + tcp_hdr + reply_bytes)
+            tcp_hdr = struct.pack('!HHLLBBHHH', port, reply_port, 2000, 1001, (5 << 4), 24, 65535, tcp_chk, 0)
+            l4 = tcp_hdr + reply_bytes
+            ip_hdr = struct.pack('!BBHHHBBH4s4s', (4 << 4) + 5, 0, 20 + len(l4), 11223, 0, 64, socket.IPPROTO_TCP, 0, src_addr, dst_addr)
+            ip_chk = checksum(ip_hdr)
+            ip_hdr = struct.pack('!BBHHHBBH4s4s', (4 << 4) + 5, 0, 20 + len(l4), 11223, 0, 64, socket.IPPROTO_TCP, ip_chk, src_addr, dst_addr)
+            raw_reply_sock.sendto(ip_hdr + l4, (iran_ip, 0))
+        else:
+            udp_reply_sock.sendto(reply_bytes, (iran_ip, reply_port))
+    except Exception:
+        pass
 
 def handle_payload(raw_bytes):
     try:
@@ -191,12 +194,19 @@ def handle_payload(raw_bytes):
             return
         text = raw_bytes[idx:].decode(errors='ignore').strip('\x00\r\n ')
         parts = text.split(':')
-        # Format: SIP:<token>:<spoof_ip>:<iran_ip>:<reply_port>:<ret_proto>[:<seq>]
-        if len(parts) >= 6:
-            token, spoof_ip, iran_ip, reply_port, ret_proto = parts[1], parts[2], parts[3], int(parts[4]), parts[5]
+        if len(parts) >= 5:
+            token, spoof_ip, iran_ip, reply_port = parts[1], parts[2], parts[3], int(parts[4])
             if expected_token != "NONE" and token != expected_token:
                 return
-            seq = f":{parts[6]}" if len(parts) >= 7 else ""
+            ret_proto = "UDP"
+            seq = ""
+            if len(parts) >= 6:
+                if parts[5] in ("UDP", "ICMP", "TCP"):
+                    ret_proto = parts[5]
+                    if len(parts) >= 7:
+                        seq = f":{parts[6]}"
+                else:
+                    seq = f":{parts[5]}"
             send_custom_reply(iran_ip, reply_port, ret_proto, f'OK:{spoof_ip}{seq}'.encode())
     except Exception:
         pass
@@ -281,16 +291,10 @@ EOF
 select_protocol() {
     echo -e "\n${CYAN}[i] Select Spoofing Transport Mode:${NC}"
     echo -e "    ${GREEN}1)${NC} ${WHITE}AUTO${NC}        ${GRAY}- Auto-Test Symmetric & Asymmetric Combos (Default)${NC}"
-    echo -e "    ${CYAN}2)${NC} ${WHITE}UDP${NC}         ${GRAY}- Standard UDP -> UDP${NC}"
-    echo -e "    ${YELLOW}3)${NC} ${WHITE}ICMP${NC}        ${GRAY}- Symmetric ICMP -> ICMP${NC}"
-    echo -e "    ${BLUE}4)${NC} ${WHITE}TCP SYN${NC}     ${GRAY}- Symmetric TCP -> TCP${NC}"
-    echo -e "    ${WHITE}5)${NC} ${YELLOW}ASYMMETRIC${NC}  ${GRAY}- Custom Mix (e.g. Iran ICMP -> Foreign UDP/TCP)${NC}"
-    read -p "Choose mode [1-5, Default: 1]: " P_CHOICE
+    echo -e "    ${YELLOW}2)${NC} ${WHITE}ASYMMETRIC${NC}  ${GRAY}- Custom Mix (e.g. Iran ICMP -> Foreign UDP/TCP)${NC}"
+    read -p "Choose mode [1-2, Default: 1]: " P_CHOICE
     case "$P_CHOICE" in
-        2) TX_PROTO="UDP"; RX_PROTO="UDP" ;;
-        3) TX_PROTO="ICMP"; RX_PROTO="ICMP" ;;
-        4) TX_PROTO="TCP"; RX_PROTO="TCP" ;;
-        5)
+        2)
             echo -e "\n  ${CYAN}Outbound Protocol (Iran -> Foreign):${NC} 1) UDP  2) ICMP  3) TCP"
             read -p "  Select Outbound [1-3, Default: 2]: " OUT_C
             case "$OUT_C" in
@@ -472,10 +476,10 @@ def build_packet(src_ip, payload):
         ip_proto = socket.IPPROTO_ICMP
     elif tx_proto == 'TCP':
         tcp_len = 20 + len(payload)
-        tcp_hdr = struct.pack('!HHLLBBHHH', local_port, dest_port, 1000, 0, (5 << 4), 2, 65535, 0, 0)
+        tcp_hdr = struct.pack('!HHLLBBHHH', local_port, dest_port, 1001, 1, (5 << 4), 24, 65535, 0, 0)
         pseudo = struct.pack('!4s4sBBH', src_addr, dst_addr, 0, socket.IPPROTO_TCP, tcp_len)
         tcp_chk = checksum(pseudo + tcp_hdr + payload)
-        tcp_hdr = struct.pack('!HHLLBBHHH', local_port, dest_port, 1000, 0, (5 << 4), 2, 65535, tcp_chk, 0)
+        tcp_hdr = struct.pack('!HHLLBBHHH', local_port, dest_port, 1001, 1, (5 << 4), 24, 65535, tcp_chk, 0)
         l4_data = tcp_hdr + payload
         ip_proto = socket.IPPROTO_TCP
     else:
@@ -689,10 +693,10 @@ def build_packet(src_ip, payload, use_tx):
         ip_proto = socket.IPPROTO_ICMP
     elif use_tx == 'TCP':
         tcp_len = 20 + len(payload)
-        tcp_hdr = struct.pack('!HHLLBBHHH', local_port, dest_port, 1000, 0, (5 << 4), 2, 65535, 0, 0)
+        tcp_hdr = struct.pack('!HHLLBBHHH', local_port, dest_port, 1001, 1, (5 << 4), 24, 65535, 0, 0)
         pseudo = struct.pack('!4s4sBBH', src_addr, dst_addr, 0, socket.IPPROTO_TCP, tcp_len)
         tcp_chk = checksum(pseudo + tcp_hdr + payload)
-        tcp_hdr = struct.pack('!HHLLBBHHH', local_port, dest_port, 1000, 0, (5 << 4), 2, 65535, tcp_chk, 0)
+        tcp_hdr = struct.pack('!HHLLBBHHH', local_port, dest_port, 1001, 1, (5 << 4), 24, 65535, tcp_chk, 0)
         l4_data = tcp_hdr + payload
         ip_proto = socket.IPPROTO_TCP
     else:
@@ -723,6 +727,15 @@ def extract_ok(pkt, use_rx):
             return body[idx:] if idx != -1 else None
     return None
 
+def drain_socket(sock):
+    sock.setblocking(False)
+    while True:
+        try:
+            sock.recvfrom(4096)
+        except Exception:
+            break
+    sock.setblocking(True)
+
 def probe_pair(test_tx, test_rx):
     if test_rx == 'ICMP':
         s_rx = socket.socket(socket.AF_INET, socket.SOCK_RAW, socket.IPPROTO_ICMP)
@@ -731,19 +744,26 @@ def probe_pair(test_tx, test_rx):
     else:
         s_rx = udp_rx
 
-    s_rx.settimeout(1.2)
+    drain_socket(s_rx)
+    s_rx.settimeout(0.4)
     ok = False
     for _ in range(2):
         try:
-            hs_payload = f'SIP:{token}:HANDSHAKE:{my_ip}:{local_port}:{test_rx}'.encode()
+            if test_rx == 'UDP':
+                hs_payload = f'SIP:{token}:HANDSHAKE:{my_ip}:{local_port}'.encode()
+            else:
+                hs_payload = f'SIP:{token}:HANDSHAKE:{my_ip}:{local_port}:{test_rx}'.encode()
             raw.sendto(build_packet(my_ip, hs_payload, test_tx), (dest_ip, 0))
             deadline = time.time() + 1.2
             while time.time() < deadline:
-                data, _ = s_rx.recvfrom(2048)
-                res = extract_ok(data, test_rx)
-                if res and res.startswith(b'OK:HANDSHAKE'):
-                    ok = True
-                    break
+                try:
+                    data, _ = s_rx.recvfrom(2048)
+                    res = extract_ok(data, test_rx)
+                    if res and res.startswith(b'OK:HANDSHAKE'):
+                        ok = True
+                        break
+                except socket.timeout:
+                    pass
             if ok:
                 break
         except Exception:
@@ -813,7 +833,10 @@ else:
 
 def send_spoof(src_ip):
     try:
-        payload = f'SIP:{token}:{src_ip}:{my_ip}:{local_port}:{sel_rx}'.encode()
+        if sel_rx == 'UDP':
+            payload = f'SIP:{token}:{src_ip}:{my_ip}:{local_port}'.encode()
+        else:
+            payload = f'SIP:{token}:{src_ip}:{my_ip}:{local_port}:{sel_rx}'.encode()
         raw.sendto(build_packet(src_ip, payload, sel_tx), (dest_ip, 0))
     except Exception:
         pass
@@ -898,7 +921,7 @@ if sorted_ips:
 EOF
 
     if [[ -s "$OUT_TXT" ]]; then
-        run_burst_stability "$DEST_IP" "$DEST_PORT" "$SECRET_TOKEN" "$TX_PROTO" "$RX_PROTO"
+        run_burst_stability "$DEST_IP" "$DEST_PORT" "$SECRET_TOKEN" "AUTO" "AUTO"
     fi
 }
 
