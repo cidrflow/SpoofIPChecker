@@ -10,7 +10,6 @@ INSTALL_PATH="/usr/local/bin/sipcheck"
 REPO_URL="https://raw.githubusercontent.com/cidrflow/SpoofIPChecker/main/sipcheck.sh"
 PROFILES_FILE="/root/.sipcheck_profiles.json"
 
-# Colors & Styling
 RED='\033[0;31m'
 GREEN='\033[0;32m'
 YELLOW='\033[1;33m'
@@ -34,19 +33,16 @@ EOF
     echo -e "${NC}"
 }
 
-# Root verification
 if [[ $EUID -ne 0 ]]; then
    echo -e "${RED}[✘] Error: This tool requires root privileges (sudo -i).${NC}"
    exit 1
 fi
 
-# Check Python3 availability
 if ! command -v python3 >/dev/null 2>&1; then
     echo -e "${RED}[✘] Error: python3 is required but not installed.${NC}"
     exit 1
 fi
 
-# First-time installation notice & setup
 if [[ "$0" != "$INSTALL_PATH" && ! -f "$INSTALL_PATH" ]]; then
     if [[ -f "$0" ]]; then
         cp "$0" "$INSTALL_PATH" 2>/dev/null
@@ -75,7 +71,9 @@ print_banner() {
     print_ascii_logo
     echo -e " ${WHITE}${BOLD}SpoofIPChecker v${VERSION}${NC} ${GRAY}|${NC} ${CYAN}github.com/cidrflow/SpoofIPChecker${NC}"
     get_network_info
-    if systemctl is-active --quiet sipcheck-reflector.socket 2>/dev/null || systemctl is-active --quiet sipcheck-reflector.service 2>/dev/null; then
+    if systemctl is-active --quiet sipcheck-reflector.socket 2>/dev/null; then
+        SVC_STATUS="${GREEN}Reflector Armed (0% Idle)${NC}"
+    elif systemctl is-active --quiet sipcheck-reflector.service 2>/dev/null; then
         SVC_STATUS="${GREEN}Reflector Armed (0% Idle)${NC}"
     else
         SVC_STATUS="${YELLOW}Offline Ready${NC}"
@@ -100,8 +98,9 @@ setup_foreign_server() {
         echo -e "${GREEN}[✓] UFW rule added for UDP port $PORT.${NC}"
     fi
     if command -v iptables >/dev/null 2>&1; then
-        iptables -C INPUT -p udp --dport "$PORT" -j ACCEPT 2>/dev/null || \
-        iptables -I INPUT -p udp --dport "$PORT" -j ACCEPT 2>/dev/null
+        if ! iptables -C INPUT -p udp --dport "$PORT" -j ACCEPT 2>/dev/null; then
+            iptables -I INPUT -p udp --dport "$PORT" -j ACCEPT 2>/dev/null
+        fi
         echo -e "${GREEN}[✓] iptables rule verified for UDP port $PORT.${NC}"
     fi
 
@@ -249,7 +248,7 @@ run_burst_stability() {
     local GOLD_TXT="/root/GOLD-IP.txt"
     local GOLD_CSV="/root/GOLD-IP_inline.txt"
 
-    if [[ ! -f "$OUT_TXT" || ! -s "$OUT_TXT" ]]; then
+    if [[ ! -s "$OUT_TXT" ]]; then
         echo -e "${RED}[✘] No clean spoof IPs found in $OUT_TXT. Run a scan first.${NC}"
         return
     fi
@@ -261,7 +260,9 @@ run_burst_stability() {
         B_TOKEN="$SECRET_TOKEN"
     fi
 
-    [[ -z "$B_IP" ]] && return
+    if [[ -z "$B_IP" ]]; then
+        return
+    fi
 
     echo -e "\n${YELLOW}[*] Auditing ALL clean IPs one-by-one to extract top GOLD-IPs...${NC}"
     python3 - "$B_IP" "$B_PORT" "$MY_IP" "$B_TOKEN" "$OUT_TXT" "$GOLD_TXT" "$GOLD_CSV" << 'EOF'
