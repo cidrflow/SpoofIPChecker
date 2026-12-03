@@ -1,11 +1,11 @@
 #!/bin/bash
 
 # ==============================================================================
-#  SpoofIPChecker v0.2.0 - Multi-Protocol Scanner, Watchdog & Multi-IP Tunnel
+#  SpoofIPChecker v0.2.1 - Multi-Protocol Scanner, Watchdog & Live SNAT Tunnel
 #  Repository: github.com/cidrflow/SpoofIPChecker
 # ==============================================================================
 
-VERSION="0.2.0"
+VERSION="0.2.1"
 APP_DIR="/root/SpoofIPChecker"
 SCRIPT_PATH="${APP_DIR}/sipcheck.sh"
 BIN_LINK="/usr/local/bin/sipcheck"
@@ -88,7 +88,7 @@ get_network_info() {
 print_banner() {
     clear
     print_ascii_logo
-    echo -e " ${WHITE}${BOLD}SpoofIPChecker v${VERSION}${NC} ${GRAY}|${NC} ${CYAN}Scanner, Watchdog & Multi-IP SNAT Tunnel${NC}"
+    echo -e " ${WHITE}${BOLD}SpoofIPChecker v${VERSION}${NC} ${GRAY}|${NC} ${CYAN}Scanner, Watchdog & Live SNAT Tunnel${NC}"
     get_network_info
     if systemctl is-active --quiet sipcheck-reflector.service 2>/dev/null; then
         SVC_STATUS="${GREEN}Reflector Armed${NC}"
@@ -117,13 +117,11 @@ fi
 
 source "$TUNNEL_CONF"
 
-# Enable IPv4 forwarding and disable rp_filter
 sysctl -w net.ipv4.ip_forward=1 >/dev/null 2>&1
 for f in /proc/sys/net/ipv4/conf/*/rp_filter; do
     echo 0 > "$f" 2>/dev/null
 done
 
-# Flush existing custom chains
 iptables -t nat -D PREROUTING -j SIPCHECK_PRE 2>/dev/null
 iptables -t nat -D POSTROUTING -j SIPCHECK_POST 2>/dev/null
 iptables -t nat -F SIPCHECK_PRE 2>/dev/null
@@ -137,7 +135,6 @@ iptables -t nat -I PREROUTING 1 -j SIPCHECK_PRE
 iptables -t nat -I POSTROUTING 1 -j SIPCHECK_POST
 
 if [[ "$ROLE" == "IRAN" ]]; then
-    # Read latest GOLD-IPs from watchdog state
     GOLD_LIST=$(python3 -c "
 import json
 try:
@@ -161,7 +158,6 @@ except Exception:
         iptables -t nat -A SIPCHECK_PRE -p tcp --dport "$P" -j DNAT --to-destination "${FOREIGN_IP}:${P}"
         iptables -t nat -A SIPCHECK_PRE -p udp --dport "$P" -j DNAT --to-destination "${FOREIGN_IP}:${P}"
 
-        # Load-balance SNAT across all GOLD-IPs
         IDX=0
         for GIP in "${IPS[@]}"; do
             REM=$((TOTAL - IDX))
@@ -181,7 +177,6 @@ elif [[ "$ROLE" == "FOREIGN" ]]; then
     for P in "${PORTS[@]}"; do
         P=$(echo "$P" | tr -d ' ')
         [[ -z "$P" ]] && continue
-        # Accept spoofed source range and masquerade reply back to Iran Server
         iptables -t nat -A SIPCHECK_POST -s "${SPOOF_SUBNET}" -p tcp --dport "$P" -j MASQUERADE
         iptables -t nat -A SIPCHECK_POST -s "${SPOOF_SUBNET}" -p udp --dport "$P" -j MASQUERADE
     done
@@ -206,16 +201,55 @@ EOF
     systemctl daemon-reload
 }
 
-setup_tunnel_menu() {
-    if systemctl is-active --quiet sipcheck-tunnel.service 2>/dev/null; then
-        echo -e "${GREEN}[i] Multi-IP SNAT Tunnel is currently ACTIVE.${NC}"
-        read -p "Do you want to STOP & Remove Tunnel (1) or RECONFIGURE (2)? [1/2]: " T_ACT
-        if [[ "$T_ACT" == "1" ]]; then
-            systemctl disable --now sipcheck-tunnel.service >/dev/null 2>&1
-            rm -f "$TUNNEL_CONF"
-            echo -e "${GREEN}[✓] Tunnel stopped and iptables NAT rules cleaned.${NC}"
-            return
+show_tunnel_status() {
+    source "$TUNNEL_CONF"
+    echo -e "\n${CYAN}╔══════════════════════════════════════════════════════════════╗${NC}"
+    echo -e "${CYAN}║              [◈] LIVE TUNNEL STATUS & TRAFFIC                ║${NC}"
+    echo -e "${CYAN}╚══════════════════════════════════════════════════════════════╝${NC}"
+    echo -e " ${WHITE}Role         :${NC} ${GREEN}${ROLE}${NC}"
+    echo -e " ${WHITE}Active Ports :${NC} ${YELLOW}${TUNNEL_PORTS}${NC}"
+
+    if [[ "$ROLE" == "IRAN" ]]; then
+        echo -e " ${WHITE}Target Server:${NC} ${GREEN}${FOREIGN_IP}${NC}"
+        FIRST_PORT=$(echo "$TUNNEL_PORTS" | cut -d',' -f1 | tr -d ' ')
+        if timeout 2 bash -c "</dev/tcp/${FOREIGN_IP}/${FIRST_PORT}" 2>/dev/null; then
+            echo -e " ${WHITE}Port Probe   :${NC} ${GREEN}ONLINE (TCP/${FIRST_PORT} Reachable)${NC}"
+        else
+            echo -e " ${WHITE}Port Probe   :${NC} ${YELLOW}NO TCP HANDSHAKE ON ${FIRST_PORT} (Check if UDP-only or service running on Foreign)${NC}"
         fi
+        echo -e "\n${CYAN}[*] Live SNAT Packet Counters per GOLD-IP (Kernel NAT Table):${NC}"
+        iptables -t nat -L SIPCHECK_POST -v -n 2>/dev/null | awk 'NR>2 && $0 ~ /SNAT/ {printf "    %-18s | Packets: %-8s | Bytes: %-10s | Proto: %s\n", $11, $1, $2, $4}'
+    else
+        echo -e " ${WHITE}Spoof Subnet :${NC} ${GREEN}${SPOOF_SUBNET}${NC}"
+        echo -e "\n${CYAN}[*] Live Incoming Spoofed Packet Counters (Kernel NAT Table):${NC}"
+        iptables -t nat -L SIPCHECK_POST -v -n 2>/dev/null | awk 'NR>2 && $0 ~ /MASQUERADE/ {printf "    Source: %-18s | Packets: %-8s | Bytes: %-10s | Proto: %s\n", $8, $1, $2, $4}'
+    fi
+    echo -e "${CYAN}────────────────────────────────────────────────────────────────${NC}\n"
+}
+
+setup_tunnel_menu() {
+    if systemctl is-active --quiet sipcheck-tunnel.service 2>/dev/null && [[ -f "$TUNNEL_CONF" ]]; then
+        show_tunnel_status
+        echo -e "  ${GREEN}1)${NC} ${WHITE}Refresh Status${NC}  ${GRAY}- Re-check live packet counters${NC}"
+        echo -e "  ${YELLOW}2)${NC} ${WHITE}Reconfigure${NC}     ${GRAY}- Change IP, Subnet or Ports${NC}"
+        echo -e "  ${RED}3)${NC} ${WHITE}Stop & Remove${NC}   ${GRAY}- Disable tunnel & clean NAT rules${NC}"
+        echo -e "  ${GRAY}0)${NC} ${WHITE}Back${NC}"
+        read -p "Choose action [0-3]: " T_ACT
+        case "$T_ACT" in
+            1)
+                show_tunnel_status
+                return
+                ;;
+            3)
+                systemctl disable --now sipcheck-tunnel.service >/dev/null 2>&1
+                rm -f "$TUNNEL_CONF"
+                echo -e "${GREEN}[✓] Tunnel stopped and iptables NAT rules cleaned.${NC}"
+                return
+                ;;
+            0)
+                return
+                ;;
+        esac
     fi
 
     echo -e "\n${CYAN}[i] Select Server Role for Multi-IP Spoof Tunnel:${NC}"
@@ -228,9 +262,7 @@ setup_tunnel_menu() {
             echo -e "${RED}[✘] No GOLD-IPs found! Run Option 2 (Iran Server Scan) first.${NC}"
             return
         fi
-        DEFAULT_F_IP=$(python3 -c "import json; print(json.load(open('$STATE_FILE')).get('dest_ip',''))")
-        read -p "Enter Foreign Server IP [Default: ${DEFAULT_F_IP}]: " F_IP
-        F_IP=${F_IP:-$DEFAULT_F_IP}
+        read -p "Enter Foreign Server IP: " F_IP
         read -p "Enter Tunnel Ports to forward (comma-separated, e.g. 443,2053,8443): " T_PORTS
         if [[ -z "$F_IP" || -z "$T_PORTS" ]]; then
             echo -e "${RED}[✘] Foreign IP and Ports are required.${NC}"
@@ -244,15 +276,13 @@ EOF
         build_tunnel_script
         systemctl enable --now sipcheck-tunnel.service >/dev/null 2>&1
         echo -e "\n${GREEN}[✓] Iran Multi-IP SNAT Tunnel is ACTIVE!${NC}"
-        echo -e "    ${GRAY}Forwarding Ports:${NC} ${WHITE}${T_PORTS}${NC} -> ${GREEN}${F_IP}${NC}"
-        echo -e "    ${GRAY}Auto-Heal       :${NC} ${YELLOW}Linked with Background Watchdog${NC}\n"
+        show_tunnel_status
 
     elif [[ "$T_ROLE" == "2" ]]; then
-        read -p "Enter Iran Server Spoof Subnet (e.g. 85.198.12.0/24 or 0.0.0.0/0): " S_SUB
-        S_SUB=${S_SUB:-0.0.0.0/0}
-        read -p "Enter Tunnel Ports to accept (same as Iran, e.g. 443,2053,8443): " T_PORTS
-        if [[ -z "$T_PORTS" ]]; then
-            echo -e "${RED}[✘] Ports are required.${NC}"
+        read -p "Enter Iran Server Spoof Subnet: " S_SUB
+        read -p "Enter Tunnel Ports to accept (comma-separated, e.g. 443,2053,8443): " T_PORTS
+        if [[ -z "$S_SUB" || -z "$T_PORTS" ]]; then
+            echo -e "${RED}[✘] Iran Spoof Subnet and Ports are required.${NC}"
             return
         fi
         cat <<EOF > "$TUNNEL_CONF"
@@ -263,7 +293,7 @@ EOF
         build_tunnel_script
         systemctl enable --now sipcheck-tunnel.service >/dev/null 2>&1
         echo -e "\n${GREEN}[✓] Foreign Tunnel Endpoint is ACTIVE!${NC}"
-        echo -e "    ${GRAY}Accepted Subnet:${NC} ${WHITE}${S_SUB}${NC} | ${GRAY}Ports:${NC} ${GREEN}${T_PORTS}${NC}\n"
+        show_tunnel_status
     fi
 }
 
@@ -495,7 +525,7 @@ urpf_status = st["urpf_status"]
 working_combos = st["working_combos"]
 all_ips = st["all_ips"]
 gold_ips = st["gold_ips"]
-ver = st.get("version", "0.2.0")
+ver = st.get("version", "0.2.1")
 
 if not gold_ips or not all_ips:
     sys.exit(0)
@@ -682,7 +712,6 @@ try:
         with open(sub_rep, 'w', encoding='utf-8') as f:
             f.write(txt_out)
 
-        # Hot-reload tunnel iptables rules if GOLD-IPs changed
         if old_set != new_set and os.path.exists(TUNNEL_APPLY):
             subprocess.run(["/bin/bash", TUNNEL_APPLY], stderr=subprocess.DEVNULL)
 
@@ -820,7 +849,7 @@ run_scanner() {
             return
         fi
         select_protocol
-        read -p "Enter Target /24 Subnet to Scan (e.g. 1.2.3.0/24): " CUSTOM_SUBNET
+        read -p "Enter Target /24 Subnet to Scan (leave empty for local subnet): " CUSTOM_SUBNET
     fi
 
     TX_PROTO=${TX_PROTO:-AUTO}
@@ -1210,7 +1239,7 @@ report_lines.append(f"{'Rank':<6} {'Spoofed IP':<18} {'Protocol':<12} {'Sent':<6
 report_lines.append("-" * 70)
 if top_gold:
     for rank, (loss, avg_rtt, recv, sip) in enumerate(top_gold, 1):
-        report_lines.append(f"#{rank:<5} {sip:<18} {active_label:<12} {count:<6} {recv:<6} {loss:>5.1f}%     {avg_rtt:>6.1f} ms")
+        report_lines.append(f"#{rank:<5} {sip:<18} {active_label:<12} 15     {recv:<6} {loss:>5.1f}%     {avg_rtt:>6.1f} ms")
 else:
     report_lines.append("No stable GOLD-IPs found.")
 report_lines.append("")
@@ -1336,7 +1365,7 @@ while true; do
     print_banner
     echo -e "  ${GREEN}1)${NC} ${WHITE}Foreign Server${NC}  ${GRAY}- Arm Asymmetric Multi-Proto Reflector${NC}"
     echo -e "  ${CYAN}2)${NC} ${WHITE}Iran Server${NC}     ${GRAY}- One-Click Scan, MTU 1400 & Auto-Watchdog${NC}"
-    echo -e "  ${BLUE}3)${NC} ${WHITE}Deploy Tunnel${NC}   ${GRAY}- Multi-IP SNAT Load-Balancing Tunnel${NC}"
+    echo -e "  ${BLUE}3)${NC} ${WHITE}Deploy Tunnel${NC}   ${GRAY}- Multi-IP SNAT Load-Balancing & Live Status${NC}"
     echo -e "  ${YELLOW}4)${NC} ${WHITE}Update Tool${NC}     ${GRAY}- Pull Latest Version from GitHub${NC}"
     echo -e "  ${RED}5)${NC} ${WHITE}Uninstall${NC}       ${GRAY}- Stop Services & Remove Tool Folder${NC}"
     echo -e "  ${GRAY}0)${NC} ${WHITE}Exit${NC}"
