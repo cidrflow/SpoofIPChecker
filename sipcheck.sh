@@ -1,7 +1,7 @@
 #!/bin/bash
 
 # ==============================================================================
-#  SpoofIPChecker v0.3.0 - Multi-Protocol Scanner, Watchdog & Asymmetric Tunnel
+#  SpoofIPChecker v0.2.2 - Multi-Protocol Scanner, Watchdog & Asymmetric Tunnel
 #  Repository: github.com/cidrflow/SpoofIPChecker
 # ==============================================================================
 
