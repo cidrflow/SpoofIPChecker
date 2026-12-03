@@ -1,11 +1,11 @@
 #!/bin/bash
 
 # ==============================================================================
-#  SpoofIPChecker v0.2.3 - Multi-Protocol Scanner, Watchdog & Asymmetric Tunnel
+#  SpoofIPChecker v0.2.4 - Multi-Protocol Scanner, Watchdog & Asymmetric Tunnel
 #  Repository: github.com/cidrflow/SpoofIPChecker
 # ==============================================================================
 
-VERSION="0.2.3"
+VERSION="0.2.4"
 APP_DIR="/root/SpoofIPChecker"
 SCRIPT_PATH="${APP_DIR}/sipcheck.sh"
 BIN_LINK="/usr/local/bin/sipcheck"
@@ -88,12 +88,12 @@ get_network_info() {
 print_banner() {
     clear
     print_ascii_logo
-    echo -e " ${WHITE}${BOLD}SpoofIPChecker v${VERSION}${NC} ${GRAY}|${NC} ${CYAN}Scanner, Watchdog & Asymmetric GRE Tunnel${NC}"
+    echo -e " ${WHITE}${BOLD}SpoofIPChecker v${VERSION}${NC} ${GRAY}|${NC} ${CYAN}Scanner, Watchdog & Asymmetric Tunnel${NC}"
     get_network_info
     if systemctl is-active --quiet sipcheck-reflector.service 2>/dev/null; then
         SVC_STATUS="${GREEN}Reflector Armed${NC}"
     elif systemctl is-active --quiet sipcheck-tunnel.service 2>/dev/null; then
-        SVC_STATUS="${GREEN}Asymmetric GRE Tunnel Active${NC}"
+        SVC_STATUS="${GREEN}Asymmetric Tunnel Active${NC}"
     elif systemctl is-active --quiet sipcheck-watchdog.timer 2>/dev/null; then
         SVC_STATUS="${GREEN}Watchdog Active${NC}"
     else
@@ -118,12 +118,14 @@ fi
 source "$TUNNEL_CONF"
 
 modprobe ip_gre 2>/dev/null
+modprobe ipip 2>/dev/null
 sysctl -w net.ipv4.ip_forward=1 >/dev/null 2>&1
 for f in /proc/sys/net/ipv4/conf/*/rp_filter; do
     echo 0 > "$f" 2>/dev/null
 done
 
-ip tunnel del sip-gre 2>/dev/null
+ip tunnel del sip-tun 2>/dev/null
+ip link del sip-tun 2>/dev/null
 iptables -t nat -D PREROUTING -j SIPCHECK_PRE 2>/dev/null
 iptables -t nat -D POSTROUTING -j SIPCHECK_POST 2>/dev/null
 iptables -t nat -F SIPCHECK_PRE 2>/dev/null
@@ -138,6 +140,7 @@ iptables -t nat -I POSTROUTING 1 -j SIPCHECK_POST
 
 IFACE=$(ip -4 route show default | awk '{print $5; exit}')
 LOCAL_MAIN_IP=$(ip -o -4 addr show dev "$IFACE" 2>/dev/null | awk '{print $4}' | cut -d/ -f1 | head -n1)
+TUN_MODE=${TUN_MODE:-GRE}
 
 if [[ "$ROLE" == "IRAN" ]]; then
     GOLD_LIST=$(python3 -c "
@@ -153,9 +156,18 @@ except Exception:
         exit 1
     fi
 
-    ip tunnel add sip-gre mode gre remote "$FOREIGN_IP" local "$LOCAL_MAIN_IP" key 100 ttl 255
-    ip link set sip-gre up mtu 1400
-    ip addr add 10.200.200.1/30 dev sip-gre
+    if [[ "$TUN_MODE" == "IPIP" ]]; then
+        ip tunnel add sip-tun mode ipip remote "$FOREIGN_IP" local "$LOCAL_MAIN_IP" ttl 255
+        PROTO_NUM="4"
+    else
+        ip tunnel add sip-tun mode gre remote "$FOREIGN_IP" local "$LOCAL_MAIN_IP" ttl 255
+        PROTO_NUM="47"
+    fi
+    ip link set sip-tun up mtu 1400
+    ip addr add 10.200.200.1/30 dev sip-tun
+
+    iptables -t raw -D OUTPUT -p "$PROTO_NUM" -d "$FOREIGN_IP" -j NOTRACK 2>/dev/null
+    iptables -t raw -D PREROUTING -p "$PROTO_NUM" -s "$FOREIGN_IP" -j NOTRACK 2>/dev/null
 
     read -ra IPS <<< "$GOLD_LIST"
     TOTAL=${#IPS[@]}
@@ -164,9 +176,9 @@ except Exception:
         REM=$((TOTAL - IDX))
         if [[ $REM -gt 1 ]]; then
             PROB=$(awk "BEGIN {printf \"%.6f\", 1/$REM}")
-            iptables -t nat -A SIPCHECK_POST -p gre -d "$FOREIGN_IP" -m statistic --mode random --probability "$PROB" -j SNAT --to-source "$GIP"
+            iptables -t nat -A SIPCHECK_POST -p "$PROTO_NUM" -d "$FOREIGN_IP" -m statistic --mode random --probability "$PROB" -j SNAT --to-source "$GIP"
         else
-            iptables -t nat -A SIPCHECK_POST -p gre -d "$FOREIGN_IP" -j SNAT --to-source "$GIP"
+            iptables -t nat -A SIPCHECK_POST -p "$PROTO_NUM" -d "$FOREIGN_IP" -j SNAT --to-source "$GIP"
         fi
         IDX=$((IDX + 1))
     done
@@ -178,32 +190,35 @@ except Exception:
         iptables -t nat -A SIPCHECK_PRE -i "$IFACE" -p tcp --dport "$P" -j DNAT --to-destination "10.200.200.2:${P}"
         iptables -t nat -A SIPCHECK_PRE -i "$IFACE" -p udp --dport "$P" -j DNAT --to-destination "10.200.200.2:${P}"
     done
-    iptables -t nat -A SIPCHECK_POST -o sip-gre -j MASQUERADE
+    iptables -t nat -A SIPCHECK_POST -o sip-tun -s 10.200.200.0/30 -j RETURN
+    iptables -t nat -A SIPCHECK_POST -o sip-tun -j MASQUERADE
 
 elif [[ "$ROLE" == "FOREIGN" ]]; then
-    # Use remote any + key 100 so spoofed packets from any IP in IRAN_SUBNET are accepted,
-    # and route inner return packets back to IRAN_MAIN_IP
-    ip tunnel add sip-gre mode gre local "$LOCAL_MAIN_IP" key 100 ttl 255
-    ip link set sip-gre up mtu 1400
-    ip addr add 10.200.200.2/30 dev sip-gre
-    ip route replace 10.200.200.1/32 via 0.0.0.0 dev sip-gre onlink 2>/dev/null
+    if [[ "$TUN_MODE" == "IPIP" ]]; then
+        ip tunnel add sip-tun mode ipip remote "$IRAN_MAIN_IP" local "$LOCAL_MAIN_IP" ttl 255
+        PROTO_NUM="4"
+    else
+        ip tunnel add sip-tun mode gre remote "$IRAN_MAIN_IP" local "$LOCAL_MAIN_IP" ttl 255
+        PROTO_NUM="47"
+    fi
+    ip link set sip-tun up mtu 1400
+    ip addr add 10.200.200.2/30 dev sip-tun
 
-    iptables -t raw -D PREROUTING -p gre -j NOTRACK 2>/dev/null
-    iptables -t raw -I PREROUTING -p gre -j NOTRACK 2>/dev/null
-    iptables -D INPUT -s "$IRAN_SUBNET" -p gre -j ACCEPT 2>/dev/null
-    iptables -I INPUT -s "$IRAN_SUBNET" -p gre -j ACCEPT 2>/dev/null
-
-    # Rewrite outer GRE destination back to IRAN_MAIN_IP on outbound reply
-    iptables -t nat -A SIPCHECK_POST -p gre -j SNAT --to-source "$LOCAL_MAIN_IP"
+    # Disable conntrack on outer tunnel packets so Linux GRE/IPIP driver accepts spoofed sources
+    # while still routing replies back to remote ($IRAN_MAIN_IP)
+    iptables -t raw -D PREROUTING -s "$IRAN_SUBNET" -p "$PROTO_NUM" -j NOTRACK 2>/dev/null
+    iptables -t raw -I PREROUTING -s "$IRAN_SUBNET" -p "$PROTO_NUM" -j NOTRACK 2>/dev/null
+    iptables -D INPUT -s "$IRAN_SUBNET" -p "$PROTO_NUM" -j ACCEPT 2>/dev/null
+    iptables -I INPUT -s "$IRAN_SUBNET" -p "$PROTO_NUM" -j ACCEPT 2>/dev/null
 
     IFS=',' read -ra PORTS <<< "$TUNNEL_PORTS"
     for P in "${PORTS[@]}"; do
         P=$(echo "$P" | tr -d ' ')
         [[ -z "$P" ]] && continue
-        iptables -t nat -A SIPCHECK_PRE -i sip-gre -p tcp --dport "$P" -j DNAT --to-destination "127.0.0.1:${P}"
-        iptables -t nat -A SIPCHECK_PRE -i sip-gre -p udp --dport "$P" -j DNAT --to-destination "127.0.0.1:${P}"
+        iptables -t nat -A SIPCHECK_PRE -i sip-tun -p tcp --dport "$P" -j DNAT --to-destination "127.0.0.1:${P}"
+        iptables -t nat -A SIPCHECK_PRE -i sip-tun -p udp --dport "$P" -j DNAT --to-destination "127.0.0.1:${P}"
     done
-    sysctl -w net.ipv4.conf.sip-gre.route_localnet=1 >/dev/null 2>&1
+    sysctl -w net.ipv4.conf.sip-tun.route_localnet=1 >/dev/null 2>&1
     iptables -t nat -A SIPCHECK_POST -o lo -j MASQUERADE
 fi
 TEOF
@@ -211,14 +226,14 @@ TEOF
 
     cat <<EOF > /etc/systemd/system/sipcheck-tunnel.service
 [Unit]
-Description=SpoofIPChecker v${VERSION} Asymmetric Multi-IP GRE Tunnel
+Description=SpoofIPChecker v${VERSION} Asymmetric Multi-IP Tunnel
 After=network.target
 
 [Service]
 Type=oneshot
 RemainAfterExit=yes
 ExecStart=/bin/bash ${TUNNEL_APPLY_PATH}
-ExecStop=/bin/bash -c "ip tunnel del sip-gre 2>/dev/null; iptables -t nat -D PREROUTING -j SIPCHECK_PRE 2>/dev/null; iptables -t nat -D POSTROUTING -j SIPCHECK_POST 2>/dev/null; iptables -t nat -F SIPCHECK_PRE 2>/dev/null; iptables -t nat -X SIPCHECK_PRE 2>/dev/null; iptables -t nat -F SIPCHECK_POST 2>/dev/null; iptables -t nat -X SIPCHECK_POST 2>/dev/null"
+ExecStop=/bin/bash -c "ip tunnel del sip-tun 2>/dev/null; iptables -t nat -D PREROUTING -j SIPCHECK_PRE 2>/dev/null; iptables -t nat -D POSTROUTING -j SIPCHECK_POST 2>/dev/null; iptables -t nat -F SIPCHECK_PRE 2>/dev/null; iptables -t nat -X SIPCHECK_PRE 2>/dev/null; iptables -t nat -F SIPCHECK_POST 2>/dev/null; iptables -t nat -X SIPCHECK_POST 2>/dev/null"
 
 [Install]
 WantedBy=multi-user.target
@@ -229,9 +244,9 @@ EOF
 show_tunnel_status() {
     source "$TUNNEL_CONF"
     echo -e "\n${CYAN}╔══════════════════════════════════════════════════════════════╗${NC}"
-    echo -e "${CYAN}║         [◈] LIVE ASYMMETRIC GRE TUNNEL & TRAFFIC             ║${NC}"
+    echo -e "${CYAN}║         [◈] LIVE ASYMMETRIC TUNNEL & TRAFFIC STATUS          ║${NC}"
     echo -e "${CYAN}╚══════════════════════════════════════════════════════════════╝${NC}"
-    echo -e " ${WHITE}Role         :${NC} ${GREEN}${ROLE}${NC}"
+    echo -e " ${WHITE}Role         :${NC} ${GREEN}${ROLE}${NC} (${YELLOW}${TUN_MODE:-GRE}${NC})"
     echo -e " ${WHITE}Active Ports :${NC} ${YELLOW}${TUNNEL_PORTS}${NC}"
 
     if [[ "$ROLE" == "IRAN" ]]; then
@@ -240,9 +255,9 @@ show_tunnel_status() {
             RTT=$(ping -c 1 -W 2 10.200.200.2 2>/dev/null | awk -F'time=' '/time=/{print $2}')
             echo -e " ${WHITE}Tunnel Link  :${NC} ${GREEN}CONNECTED (Inner Ping: ${RTT})${NC}"
         else
-            echo -e " ${WHITE}Tunnel Link  :${NC} ${RED}NO INNER PING (Ensure Foreign Tunnel is running & GRE is allowed)${NC}"
+            echo -e " ${WHITE}Tunnel Link  :${NC} ${RED}NO INNER PING (Datacenter may block ${TUN_MODE:-GRE} or Foreign not armed)${NC}"
         fi
-        echo -e "\n${CYAN}[*] Live Spoofed GRE Packet Counters per GOLD-IP:${NC}"
+        echo -e "\n${CYAN}[*] Live Spoofed Tunnel Packet Counters per GOLD-IP:${NC}"
         iptables -t nat -L SIPCHECK_POST -v -n 2>/dev/null | awk '/to:/ {for(i=1;i<=NF;i++) if($i ~ /^to:/) ip=$i; printf "    %-22s | Packets: %-8s | Bytes: %-10s\n", ip, $1, $2}'
     else
         echo -e " ${WHITE}Iran Subnet  :${NC} ${GREEN}${IRAN_SUBNET}${NC}"
@@ -253,8 +268,8 @@ show_tunnel_status() {
         else
             echo -e " ${WHITE}Tunnel Link  :${NC} ${YELLOW}WAITING FOR IRAN TUNNEL ENDPOINT${NC}"
         fi
-        echo -e "\n${CYAN}[*] Live GRE Interface Traffic (sip-gre):${NC}"
-        ip -s link show sip-gre 2>/dev/null | awk '/RX:/{getline; print "    RX Packets: " $2 " | RX Bytes: " $1} /TX:/{getline; print "    TX Packets: " $2 " | TX Bytes: " $1}'
+        echo -e "\n${CYAN}[*] Live Tunnel Interface Traffic (sip-tun):${NC}"
+        ip -s link show sip-tun 2>/dev/null | awk '/RX:/{getline; print "    RX Packets: " $2 " | RX Bytes: " $1} /TX:/{getline; print "    TX Packets: " $2 " | TX Bytes: " $1}'
     fi
     echo -e "${CYAN}────────────────────────────────────────────────────────────────${NC}\n"
 }
@@ -263,7 +278,7 @@ setup_tunnel_menu() {
     if systemctl is-active --quiet sipcheck-tunnel.service 2>/dev/null && [[ -f "$TUNNEL_CONF" ]]; then
         show_tunnel_status
         echo -e "  ${GREEN}1)${NC} ${WHITE}Refresh Status${NC}  ${GRAY}- Test inner tunnel ping & packet counters${NC}"
-        echo -e "  ${YELLOW}2)${NC} ${WHITE}Reconfigure${NC}     ${GRAY}- Change Subnet, IP or Ports${NC}"
+        echo -e "  ${YELLOW}2)${NC} ${WHITE}Reconfigure${NC}     ${GRAY}- Change Mode (GRE/IPIP), IP or Ports${NC}"
         echo -e "  ${RED}3)${NC} ${WHITE}Stop & Remove${NC}   ${GRAY}- Disable tunnel & clean rules${NC}"
         echo -e "  ${GRAY}0)${NC} ${WHITE}Back${NC}"
         read -p "Choose action [0-3]: " T_ACT
@@ -284,7 +299,17 @@ setup_tunnel_menu() {
         esac
     fi
 
-    echo -e "\n${CYAN}[i] Select Server Role for Asymmetric Multi-IP GRE Tunnel:${NC}"
+    echo -e "\n${CYAN}[i] Select Encapsulation Protocol (Must match on both servers):${NC}"
+    echo -e "    ${GREEN}1)${NC} ${WHITE}GRE${NC}   ${GRAY}- Standard GRE Tunnel (Default)${NC}"
+    echo -e "    ${YELLOW}2)${NC} ${WHITE}IPIP${NC}  ${GRAY}- Lightweight IP-in-IP (Use if GRE is filtered)${NC}"
+    read -p "Choose protocol [1-2, Default: 1]: " M_CHOICE
+    if [[ "$M_CHOICE" == "2" ]]; then
+        T_MODE="IPIP"
+    else
+        T_MODE="GRE"
+    fi
+
+    echo -e "\n${CYAN}[i] Select Server Role:${NC}"
     echo -e "    ${GREEN}1)${NC} ${WHITE}Iran Server${NC}     ${GRAY}- Encapsulate & Spoof across Top 10 GOLD-IPs${NC}"
     echo -e "    ${CYAN}2)${NC} ${WHITE}Foreign Server${NC}  ${GRAY}- Accept Iran Spoof Subnet & route back to Iran IP${NC}"
     read -p "Choose role [1-2]: " T_ROLE
@@ -302,12 +327,13 @@ setup_tunnel_menu() {
         fi
         cat <<EOF > "$TUNNEL_CONF"
 ROLE="IRAN"
+TUN_MODE="${T_MODE}"
 FOREIGN_IP="${F_IP}"
 TUNNEL_PORTS="${T_PORTS}"
 EOF
         build_tunnel_script
         systemctl enable --now sipcheck-tunnel.service >/dev/null 2>&1
-        echo -e "\n${GREEN}[✓] Iran Asymmetric GRE Tunnel is ACTIVE!${NC}"
+        echo -e "\n${GREEN}[✓] Iran Asymmetric ${T_MODE} Tunnel is ACTIVE!${NC}"
         show_tunnel_status
 
     elif [[ "$T_ROLE" == "2" ]]; then
@@ -320,13 +346,14 @@ EOF
         fi
         cat <<EOF > "$TUNNEL_CONF"
 ROLE="FOREIGN"
+TUN_MODE="${T_MODE}"
 IRAN_SUBNET="${I_SUB}"
 IRAN_MAIN_IP="${I_IP}"
 TUNNEL_PORTS="${T_PORTS}"
 EOF
         build_tunnel_script
         systemctl enable --now sipcheck-tunnel.service >/dev/null 2>&1
-        echo -e "\n${GREEN}[✓] Foreign Asymmetric GRE Tunnel is ACTIVE!${NC}"
+        echo -e "\n${GREEN}[✓] Foreign Asymmetric ${T_MODE} Tunnel is ACTIVE!${NC}"
         show_tunnel_status
     fi
 }
@@ -559,7 +586,7 @@ urpf_status = st["urpf_status"]
 working_combos = st["working_combos"]
 all_ips = st["all_ips"]
 gold_ips = st["gold_ips"]
-ver = st.get("version", "0.2.3")
+ver = st.get("version", "0.2.4")
 
 if not gold_ips or not all_ips:
     sys.exit(0)
@@ -1399,7 +1426,7 @@ while true; do
     print_banner
     echo -e "  ${GREEN}1)${NC} ${WHITE}Foreign Server${NC}  ${GRAY}- Arm Asymmetric Multi-Proto Reflector${NC}"
     echo -e "  ${CYAN}2)${NC} ${WHITE}Iran Server${NC}     ${GRAY}- One-Click Scan, MTU 1400 & Auto-Watchdog${NC}"
-    echo -e "  ${BLUE}3)${NC} ${WHITE}Deploy Tunnel${NC}   ${GRAY}- Asymmetric Multi-IP GRE Tunnel & Status${NC}"
+    echo -e "  ${BLUE}3)${NC} ${WHITE}Deploy Tunnel${NC}   ${GRAY}- Asymmetric Multi-IP Tunnel & Live Status${NC}"
     echo -e "  ${YELLOW}4)${NC} ${WHITE}Update Tool${NC}     ${GRAY}- Pull Latest Version from GitHub${NC}"
     echo -e "  ${RED}5)${NC} ${WHITE}Uninstall${NC}       ${GRAY}- Stop Services & Remove Tool Folder${NC}"
     echo -e "  ${GRAY}0)${NC} ${WHITE}Exit${NC}"
