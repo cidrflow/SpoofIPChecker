@@ -48,8 +48,15 @@ fi
 
 mkdir -p "$APP_DIR"
 
-# Install into dedicated directory & create global command symlink
-if [[ "$0" != "$SCRIPT_PATH" && "$0" != "$BIN_LINK" ]] || [[ ! -f "$SCRIPT_PATH" ]]; then
+NEED_INSTALL="0"
+if [[ "$0" != "$SCRIPT_PATH" && "$0" != "$BIN_LINK" ]]; then
+    NEED_INSTALL="1"
+fi
+if [[ ! -f "$SCRIPT_PATH" ]]; then
+    NEED_INSTALL="1"
+fi
+
+if [[ "$NEED_INSTALL" == "1" ]]; then
     if [[ -f "$0" && "$0" != /dev/fd/* ]]; then
         cp "$0" "$SCRIPT_PATH" 2>/dev/null
     else
