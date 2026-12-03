@@ -1,15 +1,15 @@
 #!/bin/bash
 
 # ==============================================================================
-#  SpoofIPChecker v0.0.2 - Offline & Crisis-Ready uRPF / IP Spoofing Scanner
+#  SpoofIPChecker v0.0.3 - Symmetric Single-Port uRPF & IP Spoofing Scanner
 #  Repository: github.com/cidrflow/SpoofIPChecker
 # ==============================================================================
 
-VERSION="0.0.2"
+VERSION="0.0.3"
 INSTALL_PATH="/usr/local/bin/sipcheck"
 REPO_URL="https://raw.githubusercontent.com/cidrflow/SpoofIPChecker/main/sipcheck.sh"
 
-# Self-install only if not already installed locally (Zero-internet on subsequent runs)
+# Self-install only if not already installed locally
 if [[ "$0" != "$INSTALL_PATH" ]] && [[ ! -f "$INSTALL_PATH" ]]; then
     if [[ -f "$0" ]]; then
         cp "$0" "$INSTALL_PATH" 2>/dev/null
@@ -30,19 +30,16 @@ GRAY='\033[0;90m'
 BOLD='\033[1m'
 NC='\033[0m'
 
-# Root verification
 if [[ $EUID -ne 0 ]]; then
    echo -e "${RED}[✘] Error: This tool requires root privileges (sudo -i).${NC}"
    exit 1
 fi
 
-# Check Python3 availability (Offline check)
 if ! command -v python3 >/dev/null 2>&1; then
     echo -e "${RED}[✘] Error: python3 is required but not installed.${NC}"
     exit 1
 fi
 
-# Offline Network Detection
 get_network_info() {
     IFACE=$(ip -4 route show default | awk '{print $5; exit}')
     if [[ -z "$IFACE" ]]; then
@@ -59,7 +56,7 @@ print_banner() {
     echo -e "${CYAN}║${GRAY}      Offline uRPF Analyzer & Subnet IP Spoofing Scanner      ${CYAN}║${NC}"
     echo -e "${CYAN}╚══════════════════════════════════════════════════════════════╝${NC}"
     get_network_info
-    echo -e " ${GRAY}Interface:${NC} ${WHITE}${IFACE:-N/A}${NC}   ${GRAY}Local IP:${NC} ${GREEN}${MY_IP:-Unknown}${NC}   ${GRAY}Mode:${NC} ${YELLOW}100% Offline Ready${NC}"
+    echo -e " ${GRAY}Interface:${NC} ${WHITE}${IFACE:-N/A}${NC}   ${GRAY}Local IP:${NC} ${GREEN}${MY_IP:-Unknown}${NC}   ${GRAY}Mode:${NC} ${YELLOW}Single-Port Symmetric${NC}"
     echo -e "${CYAN}────────────────────────────────────────────────────────────────${NC}"
 }
 
@@ -80,10 +77,11 @@ while True:
     try:
         data, addr = sock.recvfrom(1024)
         if data.startswith(b'SIP:'):
+            # Payload format: SIP:<spoofed_ip>:<iran_real_ip>:<iran_reply_port>
             parts = data.decode(errors='ignore').split(':')
-            if len(parts) == 3:
-                spoof_ip, iran_ip = parts[1], parts[2]
-                sock.sendto(f'OK:{spoof_ip}'.encode(), (iran_ip, port + 1))
+            if len(parts) == 4:
+                spoof_ip, iran_ip, reply_port = parts[1], parts[2], int(parts[3])
+                sock.sendto(f'OK:{spoof_ip}'.encode(), (iran_ip, reply_port))
     except Exception:
         pass
 EOF
@@ -109,9 +107,9 @@ while True:
         data, addr = sock.recvfrom(1024)
         if data.startswith(b'SIP:'):
             parts = data.decode(errors='ignore').split(':')
-            if len(parts) == 3:
-                spoof_ip, iran_ip = parts[1], parts[2]
-                sock.sendto(f'OK:{spoof_ip}'.encode(), (iran_ip, port + 1))
+            if len(parts) == 4:
+                spoof_ip, iran_ip, reply_port = parts[1], parts[2], int(parts[3])
+                sock.sendto(f'OK:{spoof_ip}'.encode(), (iran_ip, reply_port))
     except Exception:
         pass
 PYEOF
@@ -135,7 +133,7 @@ EOF
     systemctl enable --now sipcheck-reflector.service >/dev/null 2>&1
     systemctl restart sipcheck-reflector.service >/dev/null 2>&1
     echo -e "\n${GREEN}[✓] Permanent Auto-Reflector Service installed and running on UDP $PORT!${NC}"
-    echo -e "${GRAY}[i] Survives reboots and disconnects. Check status: systemctl status sipcheck-reflector${NC}\n"
+    echo -e "${GRAY}[i] Single-port symmetric mode active. Check status: systemctl status sipcheck-reflector${NC}\n"
 }
 
 run_scanner() {
@@ -159,7 +157,7 @@ run_scanner() {
     echo -e "\n${CYAN}┌──────────────────────────────────────────────────────────────┐${NC}"
     echo -e "${CYAN}│${NC} ${WHITE}Source IP :${NC} ${GREEN}$MY_IP${NC}"
     echo -e "${CYAN}│${NC} ${WHITE}Scan Range:${NC} ${GREEN}${SCAN_SUBNET}.1 - ${SCAN_SUBNET}.254${NC}"
-    echo -e "${CYAN}│${NC} ${WHITE}Target    :${NC} ${GREEN}$DEST_IP:$DEST_PORT (Reply Port: $((DEST_PORT+1)))${NC}"
+    echo -e "${CYAN}│${NC} ${WHITE}Target    :${NC} ${GREEN}$DEST_IP:$DEST_PORT (Symmetric Single-Port)${NC}"
     echo -e "${CYAN}└──────────────────────────────────────────────────────────────┘${NC}\n"
 
     python3 - "$DEST_IP" "$DEST_PORT" "$MY_IP" "$SCAN_SUBNET" "$OUT_TXT" "$OUT_CSV" << 'EOF'
@@ -175,6 +173,38 @@ out_csv = sys.argv[6]
 valid_ips = set()
 done = False
 
+# Bind symmetric UDP socket on Iran server
+rx = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+rx.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+rx.bind(('0.0.0.0', 0))
+local_port = rx.getsockname()[1]
+
+# Step 0: Handshake check with Foreign Server
+sys.stdout.write('\033[0;90m[*] Verifying connection to Foreign Reflector... \033[0m')
+sys.stdout.flush()
+rx.settimeout(2.5)
+connected = False
+for _ in range(2):
+    try:
+        rx.sendto(f'SIP:HANDSHAKE:{my_ip}:{local_port}'.encode(), (dest_ip, dest_port))
+        data, _ = rx.recvfrom(1024)
+        if data == b'OK:HANDSHAKE':
+            connected = True
+            break
+    except socket.timeout:
+        pass
+
+if not connected:
+    print('\033[0;31mFAILED!\033[0m')
+    print(f'\n\033[0;31m[✘] Cannot reach Foreign Reflector at {dest_ip}:{dest_port}!\033[0m')
+    print('\033[1;33m[!] Checklist to fix:\033[0m')
+    print(f'    1. Run sipcheck on {dest_ip} and select Option 1 or 2 with port {dest_port}.')
+    print(f'    2. Allow UDP port {dest_port} in Foreign Server firewall/panel.')
+    rx.close()
+    sys.exit(1)
+
+print('\033[0;32mCONNECTED!\033[0m\n')
+
 def checksum(msg):
     s = 0
     for i in range(0, len(msg), 2):
@@ -186,9 +216,9 @@ def checksum(msg):
 
 def send_spoof(raw_sock, src_ip):
     try:
-        payload = f'SIP:{src_ip}:{my_ip}'.encode()
+        payload = f'SIP:{src_ip}:{my_ip}:{local_port}'.encode()
         udp_len = 8 + len(payload)
-        udp_hdr = struct.pack('!HHHH', 45000, udp_len, 0, 0)
+        udp_hdr = struct.pack('!HHHH', local_port, dest_port, udp_len, 0)
         ip_ihl_ver = (4 << 4) + 5
         ip_tot_len = 20 + udp_len
         ip_hdr = struct.pack('!BBHHHBBH4s4s', ip_ihl_ver, 0, ip_tot_len, 54321, 0, 64, socket.IPPROTO_UDP, 0, socket.inet_aton(src_ip), socket.inet_aton(dest_ip))
@@ -199,15 +229,14 @@ def send_spoof(raw_sock, src_ip):
         pass
 
 def listener():
-    rx = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
-    rx.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
-    rx.bind(('0.0.0.0', dest_port + 1))
     rx.settimeout(0.3)
     while not done:
         try:
             data, _ = rx.recvfrom(1024)
             if data.startswith(b'OK:'):
-                valid_ips.add(data.decode(errors='ignore').split(':')[1])
+                ip_val = data.decode(errors='ignore').split(':')[1]
+                if ip_val != 'HANDSHAKE':
+                    valid_ips.add(ip_val)
         except socket.timeout:
             pass
     rx.close()
@@ -265,7 +294,7 @@ elif any(x in valid_ips for x in ['2.144.10.10', '5.52.10.10']):
 elif len(sorted_ips) > 0:
     print('\033[0;32m║\033[0m \033[0;36m[✓] STATUS: SILVER (Local /24 Subnet Spoofing Allowed)      \033[0;32m║\033[0m')
 else:
-    print('\033[0;32m║\033[0m \033[0;31m[✘] STATUS: LOCKED (Strict uRPF / Firewall Blocked Reply)    \033[0;32m║\033[0m')
+    print('\033[0;32m║\033[0m \033[0;31m[✘] STATUS: LOCKED (Strict uRPF Enabled on Datacenter)      \033[0;32m║\033[0m')
 print('\033[0;32m╚══════════════════════════════════════════════════════════════╝\033[0m')
 
 print(f' \033[1;37mValid Spoof IPs Found:\033[0m \033[0;32m{len(sorted_ips)}\033[0m')
@@ -285,7 +314,6 @@ if sorted_ips:
 EOF
 }
 
-# Main Menu Loop
 while true; do
     print_banner
     echo -e "  ${GREEN}1)${NC} ${WHITE}Foreign Server${NC}  ${GRAY}- Run Temporary Auto-Reflector${NC}"
