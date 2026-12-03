@@ -1,11 +1,11 @@
 #!/bin/bash
 
 # ==============================================================================
-#  SpoofIPChecker v0.1.2 - Asymmetric Multi-Protocol uRPF & Spoof Scanner
+#  SpoofIPChecker v0.1.3 - Asymmetric Multi-Protocol uRPF & Spoof Scanner
 #  Repository: github.com/cidrflow/SpoofIPChecker
 # ==============================================================================
 
-VERSION="0.1.2"
+VERSION="0.1.3"
 APP_DIR="/root/SpoofIPChecker"
 SCRIPT_PATH="${APP_DIR}/sipcheck.sh"
 BIN_LINK="/usr/local/bin/sipcheck"
@@ -390,30 +390,14 @@ run_burst_stability() {
     local ACTIVE_PROTO_FILE="${APP_DIR}/.active_proto"
 
     if [[ ! -s "$OUT_TXT" ]]; then
-        echo -e "${RED}[✘] No clean spoof IPs found in $OUT_TXT. Run a scan first.${NC}"
         return
-    fi
-
-    if [[ -z "$B_IP" ]]; then
-        select_or_enter_profile
-        B_IP="$DEST_IP"
-        B_PORT="$DEST_PORT"
-        B_TOKEN="$SECRET_TOKEN"
     fi
 
     if [[ "$B_TX" == "AUTO" || -z "$B_TX" ]]; then
         if [[ -f "$ACTIVE_PROTO_FILE" ]]; then
             B_TX=$(cut -d'|' -f1 "$ACTIVE_PROTO_FILE")
             B_RX=$(cut -d'|' -f2 "$ACTIVE_PROTO_FILE")
-        else
-            select_protocol
-            B_TX="$TX_PROTO"
-            B_RX="$RX_PROTO"
         fi
-    fi
-
-    if [[ -z "$B_IP" ]]; then
-        return
     fi
 
     echo -e "\n${YELLOW}[*] Auditing ALL clean IPs via [${B_TX} -> ${B_RX}] to extract GOLD-IPs...${NC}"
@@ -969,13 +953,12 @@ fi
 while true; do
     print_banner
     echo -e "  ${GREEN}1)${NC} ${WHITE}Foreign Server${NC}  ${GRAY}- Arm Asymmetric Multi-Proto Reflector${NC}"
-    echo -e "  ${CYAN}2)${NC} ${WHITE}Iran Server${NC}     ${GRAY}- Auto Symmetric/Asymmetric Scan & GOLD-IP${NC}"
-    echo -e "  ${BLUE}3)${NC} ${WHITE}Audit & GOLD-IP${NC} ${GRAY}- Re-Audit Saved IPs & Rebuild GOLD-IP File${NC}"
-    echo -e "  ${YELLOW}4)${NC} ${WHITE}Update Tool${NC}     ${GRAY}- Pull Latest Version from GitHub${NC}"
-    echo -e "  ${RED}5)${NC} ${WHITE}Uninstall${NC}       ${GRAY}- Stop Services & Remove Tool Folder${NC}"
+    echo -e "  ${CYAN}2)${NC} ${WHITE}Iran Server${NC}     ${GRAY}- Auto Multi-Proto Scan, Audit & GOLD-IP${NC}"
+    echo -e "  ${YELLOW}3)${NC} ${WHITE}Update Tool${NC}     ${GRAY}- Pull Latest Version from GitHub${NC}"
+    echo -e "  ${RED}4)${NC} ${WHITE}Uninstall${NC}       ${GRAY}- Stop Services & Remove Tool Folder${NC}"
     echo -e "  ${GRAY}0)${NC} ${WHITE}Exit${NC}"
     echo -e "${CYAN}────────────────────────────────────────────────────────────────${NC}"
-    read -p " Select an option [0-5]: " CHOICE
+    read -p " Select an option [0-4]: " CHOICE
 
     case $CHOICE in
         1)
@@ -988,11 +971,6 @@ while true; do
             read -p "Press Enter to return to menu..."
             ;;
         3)
-            run_burst_stability "" "" "" "" ""
-            echo ""
-            read -p "Press Enter to return to menu..."
-            ;;
-        4)
             echo -e "${YELLOW}[*] Updating from GitHub (Current: v${VERSION})...${NC}"
             if curl -fsSL --connect-timeout 5 "${REPO_URL}?t=$(date +%s)" -o "$SCRIPT_PATH"; then
                 chmod +x "$SCRIPT_PATH"
@@ -1006,7 +984,7 @@ while true; do
                 sleep 2
             fi
             ;;
-        5)
+        4)
             uninstall_tool
             ;;
         0)
