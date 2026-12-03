@@ -1,11 +1,11 @@
 #!/bin/bash
 
 # ==============================================================================
-#  SpoofIPChecker v0.0.1 - Offline & Crisis-Ready uRPF / IP Spoofing Scanner
+#  SpoofIPChecker v0.0.2 - Offline & Crisis-Ready uRPF / IP Spoofing Scanner
 #  Repository: github.com/cidrflow/SpoofIPChecker
 # ==============================================================================
 
-VERSION="0.0.1"
+VERSION="0.0.2"
 INSTALL_PATH="/usr/local/bin/sipcheck"
 REPO_URL="https://raw.githubusercontent.com/cidrflow/SpoofIPChecker/main/sipcheck.sh"
 
@@ -65,13 +65,17 @@ print_banner() {
 
 run_reflector() {
     local PORT=$1
-    python3 -c "
+    python3 - "$PORT" << 'EOF'
 import socket, signal, sys
+
+port = int(sys.argv[1])
 signal.signal(signal.SIGINT, lambda s, f: sys.exit(0))
 signal.signal(signal.SIGTERM, lambda s, f: sys.exit(0))
+
 sock = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
 sock.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
-sock.bind(('0.0.0.0', $PORT))
+sock.bind(('0.0.0.0', port))
+
 while True:
     try:
         data, addr = sock.recvfrom(1024)
@@ -79,15 +83,38 @@ while True:
             parts = data.decode(errors='ignore').split(':')
             if len(parts) == 3:
                 spoof_ip, iran_ip = parts[1], parts[2]
-                sock.sendto(f'OK:{spoof_ip}'.encode(), (iran_ip, $PORT + 1))
+                sock.sendto(f'OK:{spoof_ip}'.encode(), (iran_ip, port + 1))
     except Exception:
         pass
-"
+EOF
 }
 
 install_service() {
     read -p "Enter UDP port for permanent listener [Default: 19999]: " PORT
     PORT=${PORT:-19999}
+
+    cat << 'PYEOF' > /usr/local/bin/sipcheck-reflector.py
+import socket, signal, sys
+
+port = int(sys.argv[1]) if len(sys.argv) > 1 else 19999
+signal.signal(signal.SIGINT, lambda s, f: sys.exit(0))
+signal.signal(signal.SIGTERM, lambda s, f: sys.exit(0))
+
+sock = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+sock.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+sock.bind(('0.0.0.0', port))
+
+while True:
+    try:
+        data, addr = sock.recvfrom(1024)
+        if data.startswith(b'SIP:'):
+            parts = data.decode(errors='ignore').split(':')
+            if len(parts) == 3:
+                spoof_ip, iran_ip = parts[1], parts[2]
+                sock.sendto(f'OK:{spoof_ip}'.encode(), (iran_ip, port + 1))
+    except Exception:
+        pass
+PYEOF
 
     cat <<EOF > /etc/systemd/system/sipcheck-reflector.service
 [Unit]
@@ -96,7 +123,7 @@ After=network.target
 
 [Service]
 Type=simple
-ExecStart=/usr/bin/python3 -c "import socket; sock=socket.socket(socket.AF_INET,socket.SOCK_DGRAM); sock.bind(('0.0.0.0',$PORT)); [sock.sendto(f'OK:{p[1]}'.encode(),(p[2],$PORT+1)) for d,_ in iter(lambda:sock.recvfrom(1024),None) if d.startswith(b'SIP:') and len(p:=d.decode(errors='ignore').split(':'))==3]"
+ExecStart=/usr/bin/python3 /usr/local/bin/sipcheck-reflector.py ${PORT}
 Restart=always
 RestartSec=2
 
@@ -106,6 +133,7 @@ EOF
 
     systemctl daemon-reload
     systemctl enable --now sipcheck-reflector.service >/dev/null 2>&1
+    systemctl restart sipcheck-reflector.service >/dev/null 2>&1
     echo -e "\n${GREEN}[✓] Permanent Auto-Reflector Service installed and running on UDP $PORT!${NC}"
     echo -e "${GRAY}[i] Survives reboots and disconnects. Check status: systemctl status sipcheck-reflector${NC}\n"
 }
@@ -114,7 +142,7 @@ run_scanner() {
     read -p "Enter Foreign Server IP: " DEST_IP
     if [[ -z "$DEST_IP" ]]; then
         echo -e "${RED}[✘] Foreign Server IP is required.${NC}"
-        exit 1
+        return
     fi
     read -p "Enter Target UDP Port [Default: 19999]: " DEST_PORT
     DEST_PORT=${DEST_PORT:-19999}
@@ -134,15 +162,16 @@ run_scanner() {
     echo -e "${CYAN}│${NC} ${WHITE}Target    :${NC} ${GREEN}$DEST_IP:$DEST_PORT (Reply Port: $((DEST_PORT+1)))${NC}"
     echo -e "${CYAN}└──────────────────────────────────────────────────────────────┘${NC}\n"
 
-    python3 -c "
+    python3 - "$DEST_IP" "$DEST_PORT" "$MY_IP" "$SCAN_SUBNET" "$OUT_TXT" "$OUT_CSV" << 'EOF'
 import socket, struct, time, threading, sys
 
-dest_ip = '$DEST_IP'
-dest_port = $DEST_PORT
-my_ip = '$MY_IP'
-subnet = '$SCAN_SUBNET'
-out_txt = '$OUT_TXT'
-out_csv = '$OUT_CSV'
+dest_ip = sys.argv[1]
+dest_port = int(sys.argv[2])
+my_ip = sys.argv[3]
+subnet = sys.argv[4]
+out_txt = sys.argv[5]
+out_csv = sys.argv[6]
+
 valid_ips = set()
 done = False
 
@@ -193,14 +222,12 @@ except PermissionError:
     print('\033[0;31m[✘] Raw socket permission denied.\033[0m')
     sys.exit(1)
 
-# Phase 1: Global & National uRPF probes
 print('\033[1;33m[1/3] Probing uRPF boundaries (Global & National IPs)...\033[0m')
 probes = ['1.1.1.1', '8.8.8.8', '2.144.10.10', '5.52.10.10']
 for p in probes:
     send_spoof(raw, p)
     time.sleep(0.01)
 
-# Phase 2: Dual-pass /24 Subnet Sweep with progress bar
 for rnd in (1, 2):
     print(f'\033[1;33m[{rnd+1}/3] Sweeping {subnet}.0/24 subnet (Pass {rnd}/2)...\033[0m')
     for i in range(1, 255):
@@ -247,14 +274,15 @@ print(f' \033[1;37mComma-Separated File:\033[0m \033[0;36m{out_csv}\033[0m')
 print('\033[0;36m────────────────────────────────────────────────────────────────\033[0m')
 
 if sorted_ips:
-    # Print in clean 4-column grid
     for idx in range(0, len(sorted_ips), 4):
         row = sorted_ips[idx:idx+4]
         print('  ' + ''.join(f'\033[0;32m{ip:<18}\033[0m' for ip in row))
     print('\033[0;36m────────────────────────────────────────────────────────────────\033[0m')
     print('\033[0;90m[Tip] Copy-paste ready string:\033[0m')
-    print(f'\033[1;37m{",".join(sorted_ips[:15])}\033[0m' + (' ...' if len(sorted_ips) > 15 else ''))
-"
+    joined_ips = ','.join(sorted_ips[:15])
+    suffix = ' ...' if len(sorted_ips) > 15 else ''
+    print(f'\033[1;37m{joined_ips}\033[0m{suffix}')
+EOF
 }
 
 # Main Menu Loop
