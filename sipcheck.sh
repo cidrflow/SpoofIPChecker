@@ -1,11 +1,11 @@
 #!/bin/bash
 
 # ==============================================================================
-#  SpoofIPChecker v0.0.5 - Symmetric Single-Port uRPF & IP Spoofing Scanner
+#  SpoofIPChecker v0.0.6 - Symmetric Single-Port uRPF & IP Spoofing Scanner
 #  Repository: github.com/cidrflow/SpoofIPChecker
 # ==============================================================================
 
-VERSION="0.0.5"
+VERSION="0.0.6"
 INSTALL_PATH="/usr/local/bin/sipcheck"
 REPO_URL="https://raw.githubusercontent.com/cidrflow/SpoofIPChecker/main/sipcheck.sh"
 PROFILES_FILE="/root/.sipcheck_profiles.json"
@@ -80,8 +80,8 @@ print_banner() {
     else
         SVC_STATUS="${YELLOW}Offline Ready${NC}"
     fi
-    echo -e " ${GRAY}Interface:${NC} ${WHITE}${IFACE:-N/A}${NC}   ${GRAY}Local IP:${NC} ${GREEN}${MY_IP:-Unknown}${NC}   ${GRAY}Status:${NC} ${SVC_STATUS}"
-    echo -e " ${GRAY}Shortcut :${NC} Type ${WHITE}${BOLD}sipcheck${NC} anytime to return to this menu"
+    echo -e " ${GRAY}Interface:${NC}${WHITE}${IFACE:-N/A}${NC}   ${GRAY}Local IP:${NC} ${GREEN}${MY_IP:-Unknown}${NC}${GRAY}Status:${NC}${SVC_STATUS}"
+    echo -e " ${GRAY}Shortcut :${NC} Type${WHITE}${BOLD}sipcheck${NC} anytime to return to this menu"
     echo -e "${CYAN}────────────────────────────────────────────────────────────────${NC}"
 }
 
@@ -162,7 +162,7 @@ Requires=sipcheck-reflector.socket
 
 [Service]
 Type=simple
-ExecStart=/usr/bin/python3 /usr/local/bin/sipcheck-reflector.py ${PORT} ${SECRET_TOKEN}
+ExecStart=/usr/bin/python3 /usr/local/bin/sipcheck-reflector.py ${PORT}${SECRET_TOKEN}
 StandardInput=socket
 EOF
 
@@ -173,8 +173,8 @@ EOF
         echo -e "${GREEN}[✓] Zero-Idle On-Demand Reflector is ARMED!${NC}"
         echo -e "\n${CYAN}┌──────────────────────────────────────────────────────────────┐${NC}"
         echo -e "${CYAN}│${NC} ${WHITE}Foreign Server Ready (Zero-Resource Idle Mode)${NC}               ${CYAN}│${NC}"
-        echo -e "${CYAN}│${NC} ${GRAY}IP Address:${NC} ${GREEN}${MY_IP}${NC}   ${GRAY}UDP Port:${NC} ${GREEN}${PORT}${NC}                     ${CYAN}│${NC}"
-        echo -e "${CYAN}│${NC} ${GRAY}Auth Token:${NC} ${YELLOW}${SECRET_TOKEN}${NC}   ${GRAY}Idle Usage:${NC} ${WHITE}0% CPU / 0MB RAM${NC}        ${CYAN}│${NC}"
+        echo -e "${CYAN}│${NC} ${GRAY}IP Address:${NC} ${GREEN}${MY_IP}${NC}${GRAY}UDP Port:${NC}${GREEN}${PORT}${NC}                     ${CYAN}│${NC}"
+        echo -e "${CYAN}│${NC}${GRAY}Auth Token:${NC}${YELLOW}${SECRET_TOKEN}${NC}   ${GRAY}Idle Usage:${NC} ${WHITE}0% CPU / 0MB RAM${NC}        ${CYAN}│${NC}"
         echo -e "${CYAN}└──────────────────────────────────────────────────────────────┘${NC}\n"
     else
         echo -e "${RED}[✘] Failed to arm reflector socket. Check: journalctl -u sipcheck-reflector.socket${NC}\n"
@@ -200,7 +200,7 @@ except Exception:
         if [[ -n "$PROFILE_LIST" ]]; then
             echo -e "${CYAN}[i] Saved Foreign Servers:${NC}"
             while IFS='|' read -r idx p_ip p_port p_tok; do
-                echo -e "    ${GREEN}${idx})${NC} ${WHITE}${p_ip}:${p_port}${NC} ${GRAY}(Token: ${p_tok})${NC}"
+                echo -e "    ${GREEN}${idx})${NC}${WHITE}${p_ip}:${p_port}${NC}${GRAY}(Token: ${p_tok})${NC}"
             done <<< "$PROFILE_LIST"
             echo -e "    ${YELLOW}N)${NC} ${WHITE}Enter a new server${NC}"
             read -p "Select profile number or 'N' [Default: 1]: " PROF_CHOICE
@@ -250,9 +250,11 @@ run_burst_stability() {
     local B_PORT="$2"
     local B_TOKEN="$3"
     local OUT_TXT="/root/valid_spoof_ips.txt"
+    local GOLD_TXT="/root/GOLD-IP.txt"
+    local GOLD_CSV="/root/GOLD-IP_inline.txt"
 
-    if [[ ! -f "$OUT_TXT" ]] || [[ ! -s "$OUT_TXT" ]]; then
-        echo -e "${RED}[✘] No clean spoof IPs found in $OUT_TXT. Run a scan first.${NC}"
+    if [[ ! -f "$OUT_TXT" ]] \vert{}\vert{} [[ ! -s "$OUT_TXT" ]]; then
+        echo -e "${RED}[✘] No clean spoof IPs found in$OUT_TXT. Run a scan first.${NC}"
         return
     fi
 
@@ -265,8 +267,8 @@ run_burst_stability() {
 
     [[ -z "$B_IP" ]] && return
 
-    echo -e "\n${YELLOW}[*] Running 50-Packet Burst Stability & Latency Test on top clean IPs...${NC}"
-    python3 - "$B_IP" "$B_PORT" "$MY_IP" "$B_TOKEN" "$OUT_TXT" << 'EOF'
+    echo -e "\n${YELLOW}[*] Auditing ALL clean IPs one-by-one to extract top GOLD-IPs...${NC}"
+    python3 - "$B_IP" "$B_PORT" "$MY_IP" "$B_TOKEN" "$OUT_TXT" "$GOLD_TXT" "$GOLD_CSV" << 'EOF'
 import socket, struct, time, threading, sys
 
 dest_ip = sys.argv[1]
@@ -274,12 +276,13 @@ dest_port = int(sys.argv[2])
 my_ip = sys.argv[3]
 token = sys.argv[4]
 out_txt = sys.argv[5]
+gold_txt = sys.argv[6]
+gold_csv = sys.argv[7]
 
 with open(out_txt) as f:
     ips = [line.strip() for line in f if line.strip()]
 
-test_ips = ips[:5]
-if not test_ips:
+if not ips:
     sys.exit(0)
 
 rx = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
@@ -310,17 +313,17 @@ def send_pkt(src_ip, seq):
     ip_hdr = struct.pack('!BBHHHBBH4s4s', ip_ihl_ver, 0, ip_tot_len, 54321, 0, 64, socket.IPPROTO_UDP, ip_chk, socket.inet_aton(src_ip), socket.inet_aton(dest_ip))
     raw.sendto(ip_hdr + udp_hdr + payload, (dest_ip, 0))
 
-print(f'\033[0;36m{"Spoofed IP":<18} {"Sent":<8} {"Recv":<8} {"Loss %":<10} {"Avg Latency":<12}\033[0m')
-print('\033[0;90m' + '─' * 60 + '\033[0m')
+total = len(ips)
+count = 20
+results = []
 
-count = 50
-for sip in test_ips:
+for idx, sip in enumerate(ips, 1):
     sent_times = {}
     rtts = []
     done = False
 
     def rx_worker():
-        rx.settimeout(0.2)
+        rx.settimeout(0.15)
         while not done:
             try:
                 data, _ = rx.recvfrom(1024)
@@ -339,20 +342,57 @@ for sip in test_ips:
     for seq in range(count):
         sent_times[seq] = time.time()
         send_pkt(sip, seq)
-        time.sleep(0.01)
+        time.sleep(0.025)
 
-    time.sleep(0.6)
+    time.sleep(0.45)
     done = True
     t.join(timeout=1)
 
     recv = len(rtts)
     loss = ((count - recv) / count) * 100.0
-    avg_rtt = f"{(sum(rtts)/recv):.1f} ms" if recv > 0 else "N/A"
-    color = '\033[0;32m' if loss <= 5 else ('\033[1;33m' if loss <= 25 else '\033[0;31m')
-    print(f'{color}{sip:<18}\033[0m {count:<8} {recv:<8} {color}{loss:>5.1f}%    \033[0m {avg_rtt:<12}')
+    avg_rtt = (sum(rtts) / recv) if recv > 0 else 9999.0
+    results.append((loss, avg_rtt, recv, sip))
 
+    pct = int((idx / total) * 100)
+    bar = '█' * (pct // 5) + '░' * (20 - (pct // 5))
+    sys.stdout.write(f'\r      \033[0;36m[{bar}] {pct}%\033[0m  Audited: \033[0;32m{idx}/{total}\033[0m ({sip})   ')
+    sys.stdout.flush()
+
+print('\n')
 rx.close()
 raw.close()
+
+# Rank by lowest Packet Loss first, then lowest Avg Latency
+valid_ranked = [r for r in results if r[2] > 0]
+valid_ranked.sort(key=lambda x: (x[0], x[1]))
+
+top_gold = valid_ranked[:10]
+gold_ips = [r[3] for r in top_gold]
+
+with open(gold_txt, 'w') as f:
+    for ip in gold_ips:
+        f.write(ip + '\n')
+
+with open(gold_csv, 'w') as f:
+    f.write(','.join(gold_ips) + '\n')
+
+print('\033[1;33m╔══════════════════════════════════════════════════════════════╗\033[0m')
+print('\033[1;33m║          [★] TOP 10 GOLD-IPs SELECTED FOR TUNNELING          ║\033[0m')
+print('\033[1;33m╚══════════════════════════════════════════════════════════════╝\033[0m')
+print(f'\033[0;36m{"Rank":<6} {"Spoofed IP":<18} {"Sent":<7} {"Recv":<7} {"Loss %":<10} {"Avg Ping":<10}\033[0m')
+print('\033[0;90m' + '─' * 62 + '\033[0m')
+
+for rank, (loss, avg_rtt, recv, sip) in enumerate(top_gold, 1):
+    color = '\033[0;32m' if loss <= 5 else ('\033[1;33m' if loss <= 25 else '\033[0;31m')
+    print(f'#{rank:<5} {color}{sip:<18}\033[0m {count:<7} {recv:<7} {color}{loss:>5.1f}%    \033[0m {avg_rtt:>6.1f} ms')
+
+print('\033[0;36m────────────────────────────────────────────────────────────────\033[0m')
+print(f' \033[1;37mGOLD-IP Line File  :\033[0m \033[0;32m{gold_txt}\033[0m')
+print(f' \033[1;37mGOLD-IP Inline File:\033[0m \033[0;32m{gold_csv}\033[0m')
+print('\033[0;36m────────────────────────────────────────────────────────────────\033[0m')
+if gold_ips:
+    print('\033[0;90m[Tip] Ready-to-use GOLD-IP string for your tunnel config:\033[0m')
+    print(f'\033[1;33m{",".join(gold_ips)}\033[0m')
 EOF
 }
 
@@ -443,201 +483,4 @@ def send_spoof(raw_sock, src_ip):
         udp_hdr = struct.pack('!HHHH', local_port, dest_port, udp_len, 0)
         ip_ihl_ver = (4 << 4) + 5
         ip_tot_len = 20 + udp_len
-        ip_hdr = struct.pack('!BBHHHBBH4s4s', ip_ihl_ver, 0, ip_tot_len, 54321, 0, 64, socket.IPPROTO_UDP, 0, socket.inet_aton(src_ip), socket.inet_aton(dest_ip))
-        ip_chk = checksum(ip_hdr)
-        ip_hdr = struct.pack('!BBHHHBBH4s4s', ip_ihl_ver, 0, ip_tot_len, 54321, 0, 64, socket.IPPROTO_UDP, ip_chk, socket.inet_aton(src_ip), socket.inet_aton(dest_ip))
-        raw_sock.sendto(ip_hdr + udp_hdr + payload, (dest_ip, 0))
-    except Exception:
-        pass
-
-def listener():
-    rx.settimeout(0.3)
-    while not done:
-        try:
-            data, _ = rx.recvfrom(1024)
-            if data.startswith(b'OK:'):
-                ip_val = data.decode(errors='ignore').split(':')[1]
-                if ip_val != 'HANDSHAKE':
-                    valid_ips.add(ip_val)
-        except socket.timeout:
-            pass
-    rx.close()
-
-t = threading.Thread(target=listener, daemon=True)
-t.start()
-
-try:
-    raw = socket.socket(socket.AF_INET, socket.SOCK_RAW, socket.IPPROTO_RAW)
-    raw.setsockopt(socket.IPPROTO_IP, socket.IP_HDRINCL, 1)
-except PermissionError:
-    print('\033[0;31m[✘] Raw socket permission denied.\033[0m')
-    sys.exit(1)
-
-print('\033[1;33m[1/3] Probing uRPF boundaries (Global & National IPs)...\033[0m')
-probes = ['1.1.1.1', '8.8.8.8', '2.144.10.10', '5.52.10.10']
-for p in probes:
-    send_spoof(raw, p)
-    time.sleep(0.01)
-
-for rnd in (1, 2):
-    print(f'\033[1;33m[{rnd+1}/3] Sweeping {subnet}.0/24 subnet (Pass {rnd}/2)...\033[0m')
-    for i in range(1, 255):
-        src = f'{subnet}.{i}'
-        if src == my_ip:
-            continue
-        send_spoof(raw, src)
-        if i % 25 == 0 or i == 254:
-            pct = int((i / 254) * 100)
-            bar = '█' * (pct // 5) + '░' * (20 - (pct // 5))
-            sys.stdout.write(f'\r      \033[0;36m[{bar}] {pct}%\033[0m  Found: \033[0;32m{len(valid_ips)}\033[0m')
-            sys.stdout.flush()
-        time.sleep(0.004)
-    print()
-
-print('\033[0;90m[*] Collecting delayed packets (1.5s)...\033[0m')
-time.sleep(1.5)
-done = True
-t.join(timeout=1)
-raw.close()
-
-sorted_ips = sorted(valid_ips, key=lambda ip: list(map(int, ip.split('.'))))
-with open(out_txt, 'w') as f:
-    for ip in sorted_ips:
-        f.write(ip + '\n')
-
-with open(out_csv, 'w') as f:
-    f.write(','.join(sorted_ips) + '\n')
-
-print('\n\033[0;32m╔══════════════════════════════════════════════════════════════╗\033[0m')
-if any(x in valid_ips for x in ['1.1.1.1', '8.8.8.8']):
-    print('\033[0;32m║\033[0m \033[1;33m[★] STATUS: GOLD   (No uRPF - Full Arbitrary IP Spoofing!)   \033[0;32m║\033[0m')
-elif any(x in valid_ips for x in ['2.144.10.10', '5.52.10.10']):
-    print('\033[0;32m║\033[0m \033[1;36m[◈] STATUS: NATIONAL (Iran-Wide Spoofing Allowed!)          \033[0;32m║\033[0m')
-elif len(sorted_ips) > 0:
-    print('\033[0;32m║\033[0m \033[0;36m[✓] STATUS: SILVER (Local /24 Subnet Spoofing Allowed)      \033[0;32m║\033[0m')
-else:
-    print('\033[0;32m║\033[0m \033[0;31m[✘] STATUS: LOCKED (Strict uRPF Enabled on Datacenter)      \033[0;32m║\033[0m')
-print('\033[0;32m╚══════════════════════════════════════════════════════════════╝\033[0m')
-
-print(f' \033[1;37mValid Spoof IPs Found:\033[0m \033[0;32m{len(sorted_ips)}\033[0m')
-print(f' \033[1;37mLine-by-Line File   :\033[0m \033[0;36m{out_txt}\033[0m')
-print(f' \033[1;37mComma-Separated File:\033[0m \033[0;36m{out_csv}\033[0m')
-print('\033[0;36m────────────────────────────────────────────────────────────────\033[0m')
-
-if sorted_ips:
-    for idx in range(0, len(sorted_ips), 4):
-        row = sorted_ips[idx:idx+4]
-        print('  ' + ''.join(f'\033[0;32m{ip:<18}\033[0m' for ip in row))
-    print('\033[0;36m────────────────────────────────────────────────────────────────\033[0m')
-    print('\033[0;90m[Tip] Copy-paste ready string:\033[0m')
-    joined_ips = ','.join(sorted_ips[:15])
-    suffix = ' ...' if len(sorted_ips) > 15 else ''
-    print(f'\033[1;37m{joined_ips}\033[0m{suffix}')
-EOF
-
-    if [[ -s "$OUT_TXT" ]]; then
-        if [[ "$RUN_BURST" == "1" ]]; then
-            run_burst_stability "$DEST_IP" "$DEST_PORT" "$SECRET_TOKEN"
-        elif [[ "$CLI_MODE" != "CLI" ]]; then
-            echo ""
-            read -p "Run 50-packet Burst Stability & Packet Loss test on top IPs? [Y/n]: " DO_BURST
-            if [[ ! "$DO_BURST" =~ ^[Nn]$ ]]; then
-                run_burst_stability "$DEST_IP" "$DEST_PORT" "$SECRET_TOKEN"
-            fi
-        fi
-    fi
-}
-
-uninstall_tool() {
-    read -p "Are you sure you want to remove SpoofIPChecker & its service? [y/N]: " CONFIRM
-    if [[ "$CONFIRM" =~ ^[Yy]$ ]]; then
-        systemctl disable --now sipcheck-reflector.service sipcheck-reflector.socket 2>/dev/null
-        rm -f /usr/local/bin/sipcheck /usr/local/bin/sipcheck-reflector.py /etc/systemd/system/sipcheck-reflector.service /etc/systemd/system/sipcheck-reflector.socket "$PROFILES_FILE"
-        systemctl daemon-reload 2>/dev/null
-        echo -e "${GREEN}[✓] SpoofIPChecker and background socket completely removed.${NC}"
-        exit 0
-    fi
-}
-
-# Handle CLI Flags for non-interactive automation
-if [[ $# -gt 0 ]]; then
-    get_network_info
-    DEST_PORT="19999"
-    SECRET_TOKEN="NONE"
-    CUSTOM_SUBNET=""
-    RUN_BURST="0"
-    while [[ $# -gt 0 ]]; do
-        case "$1" in
-            --scan) DEST_IP="$2"; shift 2 ;;
-            --port) DEST_PORT="$2"; shift 2 ;;
-            --subnet) CUSTOM_SUBNET="$2"; shift 2 ;;
-            --token) SECRET_TOKEN="$2"; shift 2 ;;
-            --burst) RUN_BURST="1"; shift ;;
-            --help|-h)
-                echo "Usage: sipcheck --scan <FOREIGN_IP> [--port 19999] [--subnet 1.2.3.0/24] [--token SECRET] [--burst]"
-                exit 0
-                ;;
-            *) echo -e "${RED}[✘] Unknown flag: $1${NC}"; exit 1 ;;
-        esac
-    done
-    if [[ -z "$DEST_IP" ]]; then
-        echo -e "${RED}[✘] --scan <FOREIGN_IP> is required.${NC}"
-        exit 1
-    fi
-    run_scanner "CLI"
-    exit 0
-fi
-
-# Interactive Menu Loop
-while true; do
-    print_banner
-    echo -e "  ${GREEN}1)${NC} ${WHITE}Foreign Server${NC}  ${GRAY}- Arm Zero-Idle Reflector & Auto-Firewall${NC}"
-    echo -e "  ${CYAN}2)${NC} ${WHITE}Iran Server${NC}     ${GRAY}- Run Auto-Scanner, Burst Test & Export IPs${NC}"
-    echo -e "  ${BLUE}3)${NC} ${WHITE}Stability Test${NC}  ${GRAY}- 50-Packet Loss & Latency Check on Saved IPs${NC}"
-    echo -e "  ${YELLOW}4)${NC} ${WHITE}Update Tool${NC}     ${GRAY}- Pull Latest Version from GitHub${NC}"
-    echo -e "  ${RED}5)${NC} ${WHITE}Uninstall${NC}       ${GRAY}- Stop Service & Remove Tool${NC}"
-    echo -e "  ${GRAY}0)${NC} ${WHITE}Exit${NC}"
-    echo -e "${CYAN}────────────────────────────────────────────────────────────────${NC}"
-    read -p " Select an option [0-5]: " CHOICE
-
-    case $CHOICE in
-        1)
-            setup_foreign_server
-            read -p "Press Enter to return to menu..."
-            ;;
-        2)
-            run_scanner "MENU"
-            echo ""
-            read -p "Press Enter to return to menu..."
-            ;;
-        3)
-            run_burst_stability "" "" ""
-            echo ""
-            read -p "Press Enter to return to menu..."
-            ;;
-        4)
-            echo -e "${YELLOW}[*] Updating from GitHub (Current: v${VERSION})...${NC}"
-            if curl -fsSL --connect-timeout 5 "${REPO_URL}?t=$(date +%s)" -o "$INSTALL_PATH"; then
-                chmod +x "$INSTALL_PATH"
-                NEW_VER=$(grep -m1 '^VERSION=' "$INSTALL_PATH" | cut -d'"' -f2)
-                echo -e "${GREEN}[✓] Updated successfully to v${NEW_VER:-latest}! Restarting...${NC}"
-                sleep 1
-                exec "$INSTALL_PATH"
-            else
-                echo -e "${RED}[✘] Update failed (No international internet access). Using local offline version.${NC}"
-                sleep 2
-            fi
-            ;;
-        5)
-            uninstall_tool
-            ;;
-        0)
-            echo -e "${GRAY}Exiting SpoofIPChecker. Type 'sipcheck' anytime to return.${NC}"
-            exit 0
-            ;;
-        *)
-            echo -e "${RED}[!] Invalid choice.${NC}"
-            sleep 1
-            ;;
-    esac
-done
+        ip_hdr = struct.pack('!BBHHHBBH4s4s', ip_ihl_ver, 0, ip_tot_len, 54321, 0, 64, socket.IPPROTO_UDP,
