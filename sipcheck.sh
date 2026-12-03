@@ -1,16 +1,17 @@
 #!/bin/bash
 
 # ==============================================================================
-#  SpoofIPChecker v0.1.4 - Asymmetric Multi-Protocol uRPF & Spoof Scanner
+#  SpoofIPChecker v0.1.6 - Unified Report & Auto-Clipboard Spoof Scanner
 #  Repository: github.com/cidrflow/SpoofIPChecker
 # ==============================================================================
 
-VERSION="0.1.4"
+VERSION="0.1.6"
 APP_DIR="/root/SpoofIPChecker"
 SCRIPT_PATH="${APP_DIR}/sipcheck.sh"
 BIN_LINK="/usr/local/bin/sipcheck"
 REFLECTOR_PATH="${APP_DIR}/sipcheck-reflector.py"
 PROFILES_FILE="${APP_DIR}/profiles.json"
+LATEST_REPORT="${APP_DIR}/latest_report.txt"
 REPO_URL="https://raw.githubusercontent.com/cidrflow/SpoofIPChecker/main/sipcheck.sh"
 
 RED='\033[0;31m'
@@ -34,6 +35,21 @@ print_ascii_logo() {
  ╚══════╝╚═╝╚═╝      ╚═════╝╚═╝  ╚═╝╚══════╝ ╚═════╝╚═╝  ╚═╝
 EOF
     echo -e "${NC}"
+}
+
+copy_to_clipboard() {
+    local TEXT="$1"
+    if [[ -z "$TEXT" || "$TEXT" == "NONE" ]]; then
+        return
+    fi
+    local B64
+    B64=$(printf "%s" "$TEXT" | base64 | tr -d '\n')
+    printf "\033]52;c;%s\a" "$B64"
+    if command -v xclip >/dev/null 2>&1; then
+        printf "%s" "$TEXT" | xclip -selection clipboard 2>/dev/null
+    elif command -v xsel >/dev/null 2>&1; then
+        printf "%s" "$TEXT" | xsel --clipboard --input 2>/dev/null
+    fi
 }
 
 if [[ $EUID -ne 0 ]]; then
@@ -83,7 +99,7 @@ get_network_info() {
 print_banner() {
     clear
     print_ascii_logo
-    echo -e " ${WHITE}${BOLD}SpoofIPChecker v${VERSION}${NC} ${GRAY}|${NC} ${CYAN}Asymmetric Multi-Protocol & Anti-Drop Engine${NC}"
+    echo -e " ${WHITE}${BOLD}SpoofIPChecker v${VERSION}${NC} ${GRAY}|${NC} ${CYAN}Asymmetric Multi-Protocol & Auto-Clipboard${NC}"
     get_network_info
     if systemctl is-active --quiet sipcheck-reflector.service 2>/dev/null; then
         SVC_STATUS="${GREEN}Multi-Proto Reflector Armed${NC}"
@@ -380,222 +396,6 @@ with open(path, 'w') as f:
 EOF
 }
 
-run_burst_stability() {
-    local B_IP="$1"
-    local B_PORT="$2"
-    local B_TOKEN="$3"
-    local B_TX="$4"
-    local B_RX="$5"
-    local OUT_TXT="${APP_DIR}/valid_spoof_ips.txt"
-    local GOLD_TXT="${APP_DIR}/GOLD-IP.txt"
-    local GOLD_CSV="${APP_DIR}/GOLD-IP_inline.txt"
-    local GOLD_REP="${APP_DIR}/GOLD-IP_report.txt"
-    local ACTIVE_PROTO_FILE="${APP_DIR}/.active_proto"
-
-    if [[ ! -s "$OUT_TXT" ]]; then
-        return
-    fi
-
-    if [[ "$B_TX" == "AUTO" || -z "$B_TX" ]]; then
-        if [[ -f "$ACTIVE_PROTO_FILE" ]]; then
-            B_TX=$(cut -d'|' -f1 "$ACTIVE_PROTO_FILE")
-            B_RX=$(cut -d'|' -f2 "$ACTIVE_PROTO_FILE")
-        fi
-    fi
-
-    echo -e "\n${YELLOW}[*] Auditing ALL clean IPs via [${B_TX} -> ${B_RX}] to extract GOLD-IPs...${NC}"
-    python3 - "$B_IP" "$B_PORT" "$MY_IP" "$B_TOKEN" "$B_TX" "$B_RX" "$OUT_TXT" "$GOLD_TXT" "$GOLD_CSV" "$GOLD_REP" << 'EOF'
-import socket, struct, time, threading, sys
-
-dest_ip = sys.argv[1]
-dest_port = int(sys.argv[2])
-my_ip = sys.argv[3]
-token = sys.argv[4]
-tx_proto = sys.argv[5]
-rx_proto = sys.argv[6]
-out_txt = sys.argv[7]
-gold_txt = sys.argv[8]
-gold_csv = sys.argv[9]
-gold_rep = sys.argv[10]
-
-with open(out_txt) as f:
-    ips = [line.strip() for line in f if line.strip()]
-
-if not ips:
-    sys.exit(0)
-
-udp_rx = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
-udp_rx.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
-udp_rx.bind(('0.0.0.0', 0))
-local_port = udp_rx.getsockname()[1]
-
-if rx_proto == 'ICMP':
-    rx_sock = socket.socket(socket.AF_INET, socket.SOCK_RAW, socket.IPPROTO_ICMP)
-elif rx_proto == 'TCP':
-    rx_sock = socket.socket(socket.AF_INET, socket.SOCK_RAW, socket.IPPROTO_TCP)
-else:
-    rx_sock = udp_rx
-
-raw = socket.socket(socket.AF_INET, socket.SOCK_RAW, socket.IPPROTO_RAW)
-raw.setsockopt(socket.IPPROTO_IP, socket.IP_HDRINCL, 1)
-
-def checksum(msg):
-    if len(msg) % 2 == 1:
-        msg += b'\x00'
-    s = 0
-    for i in range(0, len(msg), 2):
-        w = (msg[i] << 8) + msg[i+1]
-        s += w
-    s = (s >> 16) + (s & 0xffff)
-    s += (s >> 16)
-    return ~s & 0xffff
-
-def build_packet(src_ip, payload):
-    src_addr = socket.inet_aton(src_ip)
-    dst_addr = socket.inet_aton(dest_ip)
-    ip_ihl_ver = (4 << 4) + 5
-
-    if tx_proto == 'ICMP':
-        icmp_hdr = struct.pack('!BBHHH', 8, 0, 0, 12345, 1)
-        icmp_chk = checksum(icmp_hdr + payload)
-        icmp_hdr = struct.pack('!BBHHH', 8, 0, icmp_chk, 12345, 1)
-        l4_data = icmp_hdr + payload
-        ip_proto = socket.IPPROTO_ICMP
-    elif tx_proto == 'TCP':
-        tcp_len = 20 + len(payload)
-        tcp_hdr = struct.pack('!HHLLBBHHH', local_port, dest_port, 1001, 1, (5 << 4), 24, 65535, 0, 0)
-        pseudo = struct.pack('!4s4sBBH', src_addr, dst_addr, 0, socket.IPPROTO_TCP, tcp_len)
-        tcp_chk = checksum(pseudo + tcp_hdr + payload)
-        tcp_hdr = struct.pack('!HHLLBBHHH', local_port, dest_port, 1001, 1, (5 << 4), 24, 65535, tcp_chk, 0)
-        l4_data = tcp_hdr + payload
-        ip_proto = socket.IPPROTO_TCP
-    else:
-        udp_len = 8 + len(payload)
-        l4_data = struct.pack('!HHHH', local_port, dest_port, udp_len, 0) + payload
-        ip_proto = socket.IPPROTO_UDP
-
-    ip_tot_len = 20 + len(l4_data)
-    ip_hdr = struct.pack('!BBHHHBBH4s4s', ip_ihl_ver, 0, ip_tot_len, 54321, 0, 64, ip_proto, 0, src_addr, dst_addr)
-    ip_chk = checksum(ip_hdr)
-    ip_hdr = struct.pack('!BBHHHBBH4s4s', ip_ihl_ver, 0, ip_tot_len, 54321, 0, 64, ip_proto, ip_chk, src_addr, dst_addr)
-    return ip_hdr + l4_data
-
-def extract_ok(pkt):
-    if rx_proto == 'UDP':
-        return pkt if pkt.startswith(b'OK:') else None
-    ihl = (pkt[0] & 0x0F) * 4
-    if rx_proto == 'ICMP' and len(pkt) > ihl + 8:
-        body = pkt[ihl+8:]
-        idx = body.find(b'OK:')
-        return body[idx:] if idx != -1 else None
-    if rx_proto == 'TCP' and len(pkt) >= ihl + 20:
-        dst_p = struct.unpack('!H', pkt[ihl+2:ihl+4])[0]
-        if dst_p == local_port:
-            doff = ((pkt[ihl+12] >> 4) & 0x0F) * 4
-            body = pkt[ihl+doff:]
-            idx = body.find(b'OK:')
-            return body[idx:] if idx != -1 else None
-    return None
-
-def send_pkt(src_ip, seq):
-    payload = f'SIP:{token}:{src_ip}:{my_ip}:{local_port}:{rx_proto}:{seq}'.encode()
-    raw.sendto(build_packet(src_ip, payload), (dest_ip, 0))
-
-total = len(ips)
-count = 20
-results = []
-
-for idx, sip in enumerate(ips, 1):
-    sent_times = {}
-    rtts = []
-    done = False
-
-    def rx_worker():
-        rx_sock.settimeout(0.15)
-        while not done:
-            try:
-                data, _ = rx_sock.recvfrom(2048)
-                now = time.time()
-                ok_data = extract_ok(data)
-                if ok_data:
-                    parts = ok_data.decode(errors='ignore').strip('\x00\r\n ').split(':')
-                    if len(parts) == 3 and parts[0] == 'OK' and parts[1] == sip:
-                        seq = int(parts[2])
-                        if seq in sent_times:
-                            rtts.append((now - sent_times[seq]) * 1000.0)
-            except Exception:
-                pass
-
-    t = threading.Thread(target=rx_worker, daemon=True)
-    t.start()
-
-    for seq in range(count):
-        sent_times[seq] = time.time()
-        send_pkt(sip, seq)
-        time.sleep(0.025)
-
-    time.sleep(0.45)
-    done = True
-    t.join(timeout=1)
-
-    recv = len(rtts)
-    loss = ((count - recv) / count) * 100.0
-    avg_rtt = (sum(rtts) / recv) if recv > 0 else 9999.0
-    results.append((loss, avg_rtt, recv, sip))
-
-    pct = int((idx / total) * 100)
-    bar = '█' * (pct // 5) + '░' * (20 - (pct // 5))
-    sys.stdout.write(f'\r      \033[0;36m[{bar}] {pct}%\033[0m  Audited: \033[0;32m{idx}/{total}\033[0m ({sip})   ')
-    sys.stdout.flush()
-
-print('\n')
-if rx_sock != udp_rx:
-    rx_sock.close()
-udp_rx.close()
-raw.close()
-
-valid_ranked = [r for r in results if r[2] > 0]
-valid_ranked.sort(key=lambda x: (x[0], x[1]))
-
-top_gold = valid_ranked[:10]
-gold_ips = [r[3] for r in top_gold]
-proto_label = f"{tx_proto}->{rx_proto}" if tx_proto != rx_proto else tx_proto
-
-with open(gold_txt, 'w') as f:
-    for ip in gold_ips:
-        f.write(ip + '\n')
-
-with open(gold_csv, 'w') as f:
-    f.write(','.join(gold_ips) + '\n')
-
-with open(gold_rep, 'w') as f:
-    f.write(f"Protocol: {proto_label} | Target: {dest_ip}:{dest_port}\n")
-    f.write("Rank | Spoofed IP | Protocol | Loss % | Avg Ping\n")
-    for rank, (loss, avg_rtt, recv, sip) in enumerate(top_gold, 1):
-        f.write(f"#{rank} | {sip} | {proto_label} | {loss:.1f}% | {avg_rtt:.1f}ms\n")
-
-print('\033[1;33m╔══════════════════════════════════════════════════════════════╗\033[0m')
-print(f'\033[1;33m║   [★] TOP 10 GOLD-IPs SELECTED (PROTO: {proto_label:<12})         ║\033[0m')
-print('\033[1;33m╚══════════════════════════════════════════════════════════════╝\033[0m')
-print(f'\033[0;36m{"Rank":<6} {"Spoofed IP":<18} {"Protocol":<12} {"Loss %":<10} {"Avg Ping":<10}\033[0m')
-print('\033[0;90m' + '─' * 62 + '\033[0m')
-
-for rank, (loss, avg_rtt, recv, sip) in enumerate(top_gold, 1):
-    color = '\033[0;32m' if loss <= 5 else ('\033[1;33m' if loss <= 25 else '\033[0;31m')
-    print(f'#{rank:<5} {color}{sip:<18}\033[0m {proto_label:<12} {color}{loss:>5.1f}%    \033[0m {avg_rtt:>6.1f} ms')
-
-print('\033[0;36m────────────────────────────────────────────────────────────────\033[0m')
-print(f' \033[1;37mVerified Protocol  :\033[0m \033[1;33m{proto_label}\033[0m')
-print(f' \033[1;37mGOLD-IP Line File  :\033[0m \033[0;32m{gold_txt}\033[0m')
-print(f' \033[1;37mGOLD-IP Inline File:\033[0m \033[0;32m{gold_csv}\033[0m')
-print(f' \033[1;37mGOLD-IP Full Report:\033[0m \033[0;32m{gold_rep}\033[0m')
-print('\033[0;36m────────────────────────────────────────────────────────────────\033[0m')
-if gold_ips:
-    print('\033[0;90m[Tip] Ready-to-use GOLD-IP string for your tunnel config:\033[0m')
-    print(f'\033[1;33m{",".join(gold_ips)}\033[0m')
-EOF
-}
-
 run_scanner() {
     local CLI_MODE="$1"
     if [[ "$CLI_MODE" != "CLI" ]]; then
@@ -617,11 +417,10 @@ run_scanner() {
         SCAN_SUBNET="$SUBNET"
     fi
 
-    OUT_TXT="${APP_DIR}/valid_spoof_ips.txt"
-    OUT_CSV="${APP_DIR}/valid_spoof_ips_inline.txt"
-    ACTIVE_PROTO_FILE="${APP_DIR}/.active_proto"
+    SUBNET_REPORT="${APP_DIR}/report_${SCAN_SUBNET}.0.txt"
 
-    # Temporarily allow return traffic from Foreign Server in local firewall
+    rm -f "${APP_DIR}/valid_spoof_ips.txt" "${APP_DIR}/valid_spoof_ips_inline.txt" "${APP_DIR}/GOLD-IP.txt" "${APP_DIR}/GOLD-IP_inline.txt" "${APP_DIR}/GOLD-IP_report.txt" "${APP_DIR}/.active_proto" 2>/dev/null
+
     FW_ADDED="0"
     if command -v iptables >/dev/null 2>&1; then
         if ! iptables -C INPUT -s "$DEST_IP" -j ACCEPT 2>/dev/null; then
@@ -636,19 +435,20 @@ run_scanner() {
     echo -e "${CYAN}│${NC} ${WHITE}Target    :${NC} ${GREEN}$DEST_IP:$DEST_PORT (Token: $SECRET_TOKEN)${NC}"
     echo -e "${CYAN}└──────────────────────────────────────────────────────────────┘${NC}\n"
 
-    python3 - "$DEST_IP" "$DEST_PORT" "$MY_IP" "$SCAN_SUBNET" "$SECRET_TOKEN" "$TX_PROTO" "$RX_PROTO" "$OUT_TXT" "$OUT_CSV" "$ACTIVE_PROTO_FILE" << 'EOF'
-import socket, struct, time, threading, sys
+    python3 - "$VERSION" "$DEST_IP" "$DEST_PORT" "$MY_IP" "$SCAN_SUBNET" "$SECRET_TOKEN" "$TX_PROTO" "$RX_PROTO" "$LATEST_REPORT" "$SUBNET_REPORT" << 'EOF'
+import socket, struct, time, threading, sys, base64
+from datetime import datetime
 
-dest_ip = sys.argv[1]
-dest_port = int(sys.argv[2])
-my_ip = sys.argv[3]
-subnet = sys.argv[4]
-token = sys.argv[5]
-req_tx = sys.argv[6]
-req_rx = sys.argv[7]
-out_txt = sys.argv[8]
-out_csv = sys.argv[9]
-active_proto_file = sys.argv[10]
+ver = sys.argv[1]
+dest_ip = sys.argv[2]
+dest_port = int(sys.argv[3])
+my_ip = sys.argv[4]
+subnet = sys.argv[5]
+token = sys.argv[6]
+req_tx = sys.argv[7]
+req_rx = sys.argv[8]
+latest_report = sys.argv[9]
+subnet_report = sys.argv[10]
 
 valid_ips = set()
 done = False
@@ -817,9 +617,6 @@ if not sel_tx:
     raw.close()
     sys.exit(1)
 
-with open(active_proto_file, 'w') as f:
-    f.write(f"{sel_tx}|{sel_rx}")
-
 if sel_rx == 'ICMP':
     rx_sock = socket.socket(socket.AF_INET, socket.SOCK_RAW, socket.IPPROTO_ICMP)
 elif sel_rx == 'TCP':
@@ -827,12 +624,15 @@ elif sel_rx == 'TCP':
 else:
     rx_sock = udp_rx
 
-def send_spoof(src_ip):
+def send_spoof(src_ip, seq=None):
     try:
-        if sel_rx == 'UDP':
-            payload = f'SIP:{token}:{src_ip}:{my_ip}:{local_port}'.encode()
+        if seq is None:
+            if sel_rx == 'UDP':
+                payload = f'SIP:{token}:{src_ip}:{my_ip}:{local_port}'.encode()
+            else:
+                payload = f'SIP:{token}:{src_ip}:{my_ip}:{local_port}:{sel_rx}'.encode()
         else:
-            payload = f'SIP:{token}:{src_ip}:{my_ip}:{local_port}:{sel_rx}'.encode()
+            payload = f'SIP:{token}:{src_ip}:{my_ip}:{local_port}:{sel_rx}:{seq}'.encode()
         raw.sendto(build_packet(src_ip, payload, sel_tx), (dest_ip, 0))
     except Exception:
         pass
@@ -849,9 +649,6 @@ def listener():
                     valid_ips.add(ip_val)
         except socket.timeout:
             pass
-    if rx_sock != udp_rx:
-        rx_sock.close()
-    udp_rx.close()
 
 t = threading.Thread(target=listener, daemon=True)
 t.start()
@@ -882,43 +679,163 @@ print('\033[0;90m[*] Collecting delayed packets (1.5s)...\033[0m')
 time.sleep(1.5)
 done = True
 t.join(timeout=1)
-raw.close()
 
 sorted_ips = sorted(valid_ips, key=lambda ip: list(map(int, ip.split('.'))))
-with open(out_txt, 'w') as f:
-    for ip in sorted_ips:
-        f.write(ip + '\n')
 
-with open(out_csv, 'w') as f:
-    f.write(','.join(sorted_ips) + '\n')
+if any(x in valid_ips for x in ['1.1.1.1', '8.8.8.8']):
+    urpf_status = "GOLD (No uRPF - Full Arbitrary IP Spoofing Allowed)"
+    banner_line = '\033[0;32m║\033[0m \033[1;33m[★] STATUS: GOLD   (No uRPF - Full Arbitrary IP Spoofing!)   \033[0;32m║\033[0m'
+elif any(x in valid_ips for x in ['2.144.10.10', '5.52.10.10']):
+    urpf_status = "NATIONAL (Iran-Wide Spoofing Allowed)"
+    banner_line = '\033[0;32m║\033[0m \033[1;36m[◈] STATUS: NATIONAL (Iran-Wide Spoofing Allowed!)          \033[0;32m║\033[0m'
+elif len(sorted_ips) > 0:
+    urpf_status = "SILVER (Local /24 Subnet Spoofing Allowed)"
+    banner_line = '\033[0;32m║\033[0m \033[0;36m[✓] STATUS: SILVER (Local /24 Subnet Spoofing Allowed)      \033[0;32m║\033[0m'
+else:
+    urpf_status = "LOCKED (Strict uRPF Enabled on Datacenter)"
+    banner_line = '\033[0;32m║\033[0m \033[0;31m[✘] STATUS: LOCKED (Strict uRPF Enabled on Datacenter)      \033[0;32m║\033[0m'
 
 print('\n\033[0;32m╔══════════════════════════════════════════════════════════════╗\033[0m')
-if any(x in valid_ips for x in ['1.1.1.1', '8.8.8.8']):
-    print('\033[0;32m║\033[0m \033[1;33m[★] STATUS: GOLD   (No uRPF - Full Arbitrary IP Spoofing!)   \033[0;32m║\033[0m')
-elif any(x in valid_ips for x in ['2.144.10.10', '5.52.10.10']):
-    print('\033[0;32m║\033[0m \033[1;36m[◈] STATUS: NATIONAL (Iran-Wide Spoofing Allowed!)          \033[0;32m║\033[0m')
-elif len(sorted_ips) > 0:
-    print('\033[0;32m║\033[0m \033[0;36m[✓] STATUS: SILVER (Local /24 Subnet Spoofing Allowed)      \033[0;32m║\033[0m')
-else:
-    print('\033[0;32m║\033[0m \033[0;31m[✘] STATUS: LOCKED (Strict uRPF Enabled on Datacenter)      \033[0;32m║\033[0m')
+print(banner_line)
 print('\033[0;32m╚══════════════════════════════════════════════════════════════╝\033[0m')
-
 print(f' \033[1;37mProtocol Answered    :\033[0m \033[1;33m{active_label}\033[0m (All Open: {", ".join(working_combos)})')
-print(f' \033[1;37mValid Spoof IPs Found:\033[0m \033[0;32m{len(sorted_ips)}\033[0m')
-print(f' \033[1;37mAll Valid IPs File   :\033[0m \033[0;36m{out_txt}\033[0m')
-print(f' \033[1;37mAll Valid Inline File:\033[0m \033[0;36m{out_csv}\033[0m')
-print('\033[0;36m────────────────────────────────────────────────────────────────\033[0m')
+print(f' \033[1;37mValid Spoof IPs Found:\033[0m \033[0;32m{len(sorted_ips)} / 254\033[0m')
+
+top_gold = []
+count = 20
 
 if sorted_ips:
-    for idx in range(0, len(sorted_ips), 4):
-        row = sorted_ips[idx:idx+4]
-        print('  ' + ''.join(f'\033[0;32m{ip:<18}\033[0m' for ip in row))
-    print('\033[0;36m────────────────────────────────────────────────────────────────\033[0m')
-EOF
+    print(f'\n\033[1;33m[*] Auditing ALL {len(sorted_ips)} clean IPs via [{active_label}] to rank Top 10 GOLD-IPs...\033[0m')
+    total = len(sorted_ips)
+    results = []
+    drain_socket(rx_sock)
 
-    if [[ -s "$OUT_TXT" ]]; then
-        run_burst_stability "$DEST_IP" "$DEST_PORT" "$SECRET_TOKEN" "AUTO" "AUTO"
-    fi
+    for idx, sip in enumerate(sorted_ips, 1):
+        sent_times = {}
+        rtts = []
+        b_done = False
+
+        def rx_worker():
+            rx_sock.settimeout(0.15)
+            while not b_done:
+                try:
+                    data, _ = rx_sock.recvfrom(2048)
+                    now = time.time()
+                    ok_data = extract_ok(data, sel_rx)
+                    if ok_data:
+                        parts = ok_data.decode(errors='ignore').strip('\x00\r\n ').split(':')
+                        if len(parts) == 3 and parts[0] == 'OK' and parts[1] == sip:
+                            seq = int(parts[2])
+                            if seq in sent_times:
+                                rtts.append((now - sent_times[seq]) * 1000.0)
+                except Exception:
+                    pass
+
+        bt = threading.Thread(target=rx_worker, daemon=True)
+        bt.start()
+
+        for seq in range(count):
+            sent_times[seq] = time.time()
+            send_spoof(sip, seq)
+            time.sleep(0.025)
+
+        time.sleep(0.45)
+        b_done = True
+        bt.join(timeout=1)
+
+        recv = len(rtts)
+        loss = ((count - recv) / count) * 100.0
+        avg_rtt = (sum(rtts) / recv) if recv > 0 else 9999.0
+        results.append((loss, avg_rtt, recv, sip))
+
+        pct = int((idx / total) * 100)
+        bar = '█' * (pct // 5) + '░' * (20 - (pct // 5))
+        sys.stdout.write(f'\r      \033[0;36m[{bar}] {pct}%\033[0m  Audited: \033[0;32m{idx}/{total}\033[0m ({sip})   ')
+        sys.stdout.flush()
+
+    print('\n')
+    valid_ranked = [r for r in results if r[2] > 0]
+    valid_ranked.sort(key=lambda x: (x[0], x[1]))
+    top_gold = valid_ranked[:10]
+
+if rx_sock != udp_rx:
+    rx_sock.close()
+udp_rx.close()
+raw.close()
+
+gold_ips = [r[3] for r in top_gold]
+gold_inline = ",".join(gold_ips) if gold_ips else "NONE"
+now_str = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
+
+report_lines = []
+report_lines.append("======================================================================")
+report_lines.append(f"  SpoofIPChecker v{ver} - Comprehensive Spoofing & uRPF Audit Report")
+report_lines.append("======================================================================")
+report_lines.append("")
+report_lines.append("[1. SCAN SUMMARY & METADATA]")
+report_lines.append("# اطلاعات کلی اسکن، وضعیت uRPF دیتاسنتر و پروتکل های باز تایید شده")
+report_lines.append(f"Date & Time      : {now_str}")
+report_lines.append(f"Iran Source IP   : {my_ip}")
+report_lines.append(f"Scanned Subnet   : {subnet}.0/24")
+report_lines.append(f"Foreign Target   : {dest_ip}:{dest_port}")
+report_lines.append(f"uRPF Status      : {urpf_status}")
+report_lines.append(f"Active Protocol  : {active_label} (All Open Paths: {', '.join(working_combos)})")
+report_lines.append(f"Total Valid IPs  : {len(sorted_ips)} / 254")
+report_lines.append("")
+report_lines.append("[2. TOP 10 GOLD-IPs - READY FOR TUNNEL CONFIG (INLINE)]")
+report_lines.append("# رشته یک خطی ۱۰ آی پی برتر (کمترین پکت لاس و پینگ) جهت کپی مستقیم در پنل یا کانفیگ:")
+report_lines.append(gold_inline)
+report_lines.append("")
+report_lines.append("[3. TOP 10 GOLD-IPs - DETAILED STABILITY METRICS]")
+report_lines.append("# جدول جزئیات تست ۲۰ پکتی برای ۱۰ آی پی برتر:")
+report_lines.append(f"{'Rank':<6} {'Spoofed IP':<18} {'Protocol':<12} {'Sent':<6} {'Recv':<6} {'Loss %':<10} {'Avg Ping':<10}")
+report_lines.append("-" * 70)
+if top_gold:
+    for rank, (loss, avg_rtt, recv, sip) in enumerate(top_gold, 1):
+        report_lines.append(f"#{rank:<5} {sip:<18} {active_label:<12} {count:<6} {recv:<6} {loss:>5.1f}%     {avg_rtt:>6.1f} ms")
+else:
+    report_lines.append("No stable GOLD-IPs found.")
+report_lines.append("")
+report_lines.append("[4. ALL VALID SPOOFABLE IPs - INLINE & LIST]")
+report_lines.append("# لیست کامل تمام آی پی های سالم پیدا شده در این ساب نت:")
+report_lines.append("# --- Inline Format ---")
+report_lines.append(",".join(sorted_ips) if sorted_ips else "NONE")
+report_lines.append("")
+report_lines.append("# --- Line-by-Line Format ---")
+if sorted_ips:
+    for ip in sorted_ips:
+        report_lines.append(ip)
+else:
+    report_lines.append("NONE")
+report_lines.append("")
+
+full_report_text = "\n".join(report_lines)
+with open(latest_report, 'w', encoding='utf-8') as f:
+    f.write(full_report_text)
+with open(subnet_report, 'w', encoding='utf-8') as f:
+    f.write(full_report_text)
+
+if top_gold:
+    print('\033[1;33m╔════════════════════════════════════════════════════════════════════╗\033[0m')
+    print(f'\033[1;33m║      [★] TOP 10 GOLD-IPs SELECTED (PROTO: {active_label:<12})            ║\033[0m')
+    print('\033[1;33m╚════════════════════════════════════════════════════════════════════╝\033[0m')
+    print(f'\033[0;36m{"Rank":<6} {"Spoofed IP":<18} {"Protocol":<12} {"Sent":<6} {"Recv":<6} {"Loss %":<10} {"Avg Ping":<10}\033[0m')
+    print('\033[0;90m' + '─' * 70 + '\033[0m')
+    for rank, (loss, avg_rtt, recv, sip) in enumerate(top_gold, 1):
+        color = '\033[0;32m' if loss <= 5 else ('\033[1;33m' if loss <= 25 else '\033[0;31m')
+        print(f'#{rank:<5} {color}{sip:<18}\033[0m {active_label:<12} {count:<6} {recv:<6} {color}{loss:>5.1f}%    \033[0m {avg_rtt:>6.1f} ms')
+
+print('\033[0;36m──────────────────────────────────────────────────────────────────────\033[0m')
+print(f' \033[1;37mUnified Latest Report :\033[0m \033[0;32m{latest_report}\033[0m')
+print(f' \033[1;37mSubnet Archive Report :\033[0m \033[0;36m{subnet_report}\033[0m')
+print('\033[0;36m──────────────────────────────────────────────────────────────────────\033[0m')
+if gold_ips:
+    b64_clip = base64.b64encode(gold_inline.encode()).decode()
+    sys.stdout.write(f'\033]52;c;{b64_clip}\a')
+    sys.stdout.flush()
+    print('\033[0;32m[✓] AUTO-COPIED TO YOUR CLIPBOARD! (Just press Ctrl+V in your tunnel config)\033[0m')
+    print(f'\033[1;33m{gold_inline}\033[0m')
+EOF
 
     if [[ "$FW_ADDED" == "1" ]]; then
         iptables -D INPUT -s "$DEST_IP" -j ACCEPT 2>/dev/null
@@ -937,6 +854,29 @@ uninstall_tool() {
 }
 
 if [[ $# -gt 0 ]]; then
+    if [[ "$1" == "--last" || "$1" == "-l" ]]; then
+        if [[ -f "$LATEST_REPORT" ]]; then
+            cat "$LATEST_REPORT"
+        else
+            echo -e "${RED}[✘] No report found yet. Run a scan first.${NC}"
+        fi
+        exit 0
+    fi
+    if [[ "$1" == "--copy" || "$1" == "-c" ]]; then
+        if [[ -f "$LATEST_REPORT" ]]; then
+            GOLD_STR=$(awk '/^\[2\. TOP 10 GOLD-IPs/{flag=1; next} /^\[3\./{flag=0} flag && !/^#/ && NF' "$LATEST_REPORT" | head -n1)
+            if [[ -n "$GOLD_STR" && "$GOLD_STR" != "NONE" ]]; then
+                copy_to_clipboard "$GOLD_STR"
+                echo -e "${GREEN}[✓] Copied GOLD-IP string to clipboard:${NC}"
+                echo -e "${YELLOW}${GOLD_STR}${NC}"
+            else
+                echo -e "${RED}[✘] No GOLD-IPs found in latest report.${NC}"
+            fi
+        else
+            echo -e "${RED}[✘] No report found yet. Run a scan first.${NC}"
+        fi
+        exit 0
+    fi
     get_network_info
     DEST_PORT="19999"
     SECRET_TOKEN="NONE"
@@ -953,6 +893,8 @@ if [[ $# -gt 0 ]]; then
             --rx) RX_PROTO=$(echo "$2" | tr '[:lower:]' '[:upper:]'); shift 2 ;;
             --help|-h)
                 echo "Usage: sipcheck --scan <FOREIGN_IP> [--port 19999] [--tx AUTO|UDP|ICMP|TCP] [--rx AUTO|UDP|ICMP|TCP] [--subnet 1.2.3.0/24] [--token SECRET]"
+                echo "       sipcheck --last   (View latest unified scan report)"
+                echo "       sipcheck --copy   (Auto-copy latest GOLD-IP string to clipboard)"
                 exit 0
                 ;;
             *) echo -e "${RED}[✘] Unknown flag: $1${NC}"; exit 1 ;;
@@ -969,7 +911,7 @@ fi
 while true; do
     print_banner
     echo -e "  ${GREEN}1)${NC} ${WHITE}Foreign Server${NC}  ${GRAY}- Arm Asymmetric Multi-Proto Reflector${NC}"
-    echo -e "  ${CYAN}2)${NC} ${WHITE}Iran Server${NC}     ${GRAY}- Auto Multi-Proto Scan, Audit & GOLD-IP${NC}"
+    echo -e "  ${CYAN}2)${NC} ${WHITE}Iran Server${NC}     ${GRAY}- Auto Multi-Proto Scan & Unified Report${NC}"
     echo -e "  ${YELLOW}3)${NC} ${WHITE}Update Tool${NC}     ${GRAY}- Pull Latest Version from GitHub${NC}"
     echo -e "  ${RED}4)${NC} ${WHITE}Uninstall${NC}       ${GRAY}- Stop Services & Remove Tool Folder${NC}"
     echo -e "  ${GRAY}0)${NC} ${WHITE}Exit${NC}"
