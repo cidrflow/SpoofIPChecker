@@ -1,11 +1,11 @@
 #!/bin/bash
 
 # ==============================================================================
-#  SpoofIPChecker v0.0.3 - Symmetric Single-Port uRPF & IP Spoofing Scanner
+#  SpoofIPChecker v0.0.4 - Symmetric Single-Port uRPF & IP Spoofing Scanner
 #  Repository: github.com/cidrflow/SpoofIPChecker
 # ==============================================================================
 
-VERSION="0.0.3"
+VERSION="0.0.4"
 INSTALL_PATH="/usr/local/bin/sipcheck"
 REPO_URL="https://raw.githubusercontent.com/cidrflow/SpoofIPChecker/main/sipcheck.sh"
 
@@ -56,40 +56,30 @@ print_banner() {
     echo -e "${CYAN}║${GRAY}      Offline uRPF Analyzer & Subnet IP Spoofing Scanner      ${CYAN}║${NC}"
     echo -e "${CYAN}╚══════════════════════════════════════════════════════════════╝${NC}"
     get_network_info
-    echo -e " ${GRAY}Interface:${NC} ${WHITE}${IFACE:-N/A}${NC}   ${GRAY}Local IP:${NC} ${GREEN}${MY_IP:-Unknown}${NC}   ${GRAY}Mode:${NC} ${YELLOW}Single-Port Symmetric${NC}"
+    if systemctl is-active --quiet sipcheck-reflector.service 2>/dev/null; then
+        SVC_STATUS="${GREEN}Reflector Active${NC}"
+    else
+        SVC_STATUS="${YELLOW}Offline Ready${NC}"
+    fi
+    echo -e " ${GRAY}Interface:${NC} ${WHITE}${IFACE:-N/A}${NC}   ${GRAY}Local IP:${NC} ${GREEN}${MY_IP:-Unknown}${NC}   ${GRAY}Status:${NC} ${SVC_STATUS}"
     echo -e "${CYAN}────────────────────────────────────────────────────────────────${NC}"
 }
 
-run_reflector() {
-    local PORT=$1
-    python3 - "$PORT" << 'EOF'
-import socket, signal, sys
-
-port = int(sys.argv[1])
-signal.signal(signal.SIGINT, lambda s, f: sys.exit(0))
-signal.signal(signal.SIGTERM, lambda s, f: sys.exit(0))
-
-sock = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
-sock.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
-sock.bind(('0.0.0.0', port))
-
-while True:
-    try:
-        data, addr = sock.recvfrom(1024)
-        if data.startswith(b'SIP:'):
-            # Payload format: SIP:<spoofed_ip>:<iran_real_ip>:<iran_reply_port>
-            parts = data.decode(errors='ignore').split(':')
-            if len(parts) == 4:
-                spoof_ip, iran_ip, reply_port = parts[1], parts[2], int(parts[3])
-                sock.sendto(f'OK:{spoof_ip}'.encode(), (iran_ip, reply_port))
-    except Exception:
-        pass
-EOF
-}
-
-install_service() {
-    read -p "Enter UDP port for permanent listener [Default: 19999]: " PORT
+setup_foreign_server() {
+    read -p "Enter UDP listening port [Default: 19999]: " PORT
     PORT=${PORT:-19999}
+
+    echo -e "\n${YELLOW}[*] Configuring Foreign Server Auto-Reflector on UDP port $PORT...${NC}"
+
+    if command -v ufw >/dev/null 2>&1 && ufw status | grep -q "Status: active"; then
+        ufw allow "${PORT}/udp" >/dev/null 2>&1
+        echo -e "${GREEN}[✓] UFW rule added for UDP port $PORT.${NC}"
+    fi
+    if command -v iptables >/dev/null 2>&1; then
+        iptables -C INPUT -p udp --dport "$PORT" -j ACCEPT 2>/dev/null || \
+        iptables -I INPUT -p udp --dport "$PORT" -j ACCEPT 2>/dev/null
+        echo -e "${GREEN}[✓] iptables rule verified for UDP port $PORT.${NC}"
+    fi
 
     cat << 'PYEOF' > /usr/local/bin/sipcheck-reflector.py
 import socket, signal, sys
@@ -132,8 +122,17 @@ EOF
     systemctl daemon-reload
     systemctl enable --now sipcheck-reflector.service >/dev/null 2>&1
     systemctl restart sipcheck-reflector.service >/dev/null 2>&1
-    echo -e "\n${GREEN}[✓] Permanent Auto-Reflector Service installed and running on UDP $PORT!${NC}"
-    echo -e "${GRAY}[i] Single-port symmetric mode active. Check status: systemctl status sipcheck-reflector${NC}\n"
+
+    if systemctl is-active --quiet sipcheck-reflector.service; then
+        echo -e "${GREEN}[✓] Background Reflector Service is ACTIVE and running!${NC}"
+        echo -e "\n${CYAN}┌──────────────────────────────────────────────────────────────┐${NC}"
+        echo -e "${CYAN}│${NC} ${WHITE}Foreign Server Ready!${NC}                                        ${CYAN}│${NC}"
+        echo -e "${CYAN}│${NC} ${GRAY}IP Address:${NC} ${GREEN}${MY_IP}${NC}   ${GRAY}UDP Port:${NC} ${GREEN}${PORT}${NC}                     ${CYAN}│${NC}"
+        echo -e "${CYAN}│${NC} ${GRAY}Persistence:${NC} ${WHITE}Auto-starts on reboot (No SSH needed)${NC}           ${CYAN}│${NC}"
+        echo -e "${CYAN}└──────────────────────────────────────────────────────────────┘${NC}\n"
+    else
+        echo -e "${RED}[✘] Failed to start reflector service. Check: journalctl -u sipcheck-reflector${NC}\n"
+    fi
 }
 
 run_scanner() {
@@ -144,7 +143,7 @@ run_scanner() {
     fi
     read -p "Enter Target UDP Port [Default: 19999]: " DEST_PORT
     DEST_PORT=${DEST_PORT:-19999}
-    read -p "Target /24 Subnet to Scan [Default: ${SUBNET}.0/24]: " CUSTOM_SUBNET
+    read -p "Enter Target /24 Subnet to Scan (e.g. 1.2.3.0/24): " CUSTOM_SUBNET
     if [[ -n "$CUSTOM_SUBNET" ]]; then
         SCAN_SUBNET=$(echo "$CUSTOM_SUBNET" | cut -d. -f1-3)
     else
@@ -173,13 +172,11 @@ out_csv = sys.argv[6]
 valid_ips = set()
 done = False
 
-# Bind symmetric UDP socket on Iran server
 rx = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
 rx.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
 rx.bind(('0.0.0.0', 0))
 local_port = rx.getsockname()[1]
 
-# Step 0: Handshake check with Foreign Server
 sys.stdout.write('\033[0;90m[*] Verifying connection to Foreign Reflector... \033[0m')
 sys.stdout.flush()
 rx.settimeout(2.5)
@@ -198,8 +195,8 @@ if not connected:
     print('\033[0;31mFAILED!\033[0m')
     print(f'\n\033[0;31m[✘] Cannot reach Foreign Reflector at {dest_ip}:{dest_port}!\033[0m')
     print('\033[1;33m[!] Checklist to fix:\033[0m')
-    print(f'    1. Run sipcheck on {dest_ip} and select Option 1 or 2 with port {dest_port}.')
-    print(f'    2. Allow UDP port {dest_port} in Foreign Server firewall/panel.')
+    print(f'    1. Run sipcheck on {dest_ip} and select Option 1 with port {dest_port}.')
+    print(f'    2. Allow UDP port {dest_port} in Foreign Server cloud panel.')
     rx.close()
     sys.exit(1)
 
@@ -314,35 +311,40 @@ if sorted_ips:
 EOF
 }
 
+uninstall_tool() {
+    read -p "Are you sure you want to remove SpoofIPChecker & its service? [y/N]: " CONFIRM
+    if [[ "$CONFIRM" =~ ^[Yy]$ ]]; then
+        systemctl disable --now sipcheck-reflector.service 2>/dev/null
+        rm -f /usr/local/bin/sipcheck /usr/local/bin/sipcheck-reflector.py /etc/systemd/system/sipcheck-reflector.service
+        systemctl daemon-reload 2>/dev/null
+        echo -e "${GREEN}[✓] SpoofIPChecker and background service completely removed.${NC}"
+        exit 0
+    fi
+}
+
 while true; do
     print_banner
-    echo -e "  ${GREEN}1)${NC} ${WHITE}Foreign Server${NC}  ${GRAY}- Run Temporary Auto-Reflector${NC}"
-    echo -e "  ${GREEN}2)${NC} ${WHITE}Foreign Service${NC} ${GRAY}- Install Permanent Background Reflector (Recommended)${NC}"
-    echo -e "  ${CYAN}3)${NC} ${WHITE}Iran Server${NC}     ${GRAY}- Run Auto-Scanner & Export Clean IPs${NC}"
-    echo -e "  ${YELLOW}4)${NC} ${WHITE}Update Tool${NC}     ${GRAY}- Pull Latest Version from GitHub (Requires Net)${NC}"
-    echo -e "  ${RED}0)${NC} ${WHITE}Exit${NC}"
+    echo -e "  ${GREEN}1)${NC} ${WHITE}Foreign Server${NC}  ${GRAY}- Auto-Setup Firewall & Permanent Reflector${NC}"
+    echo -e "  ${CYAN}2)${NC} ${WHITE}Iran Server${NC}     ${GRAY}- Run Auto-Scanner & Export Clean IPs${NC}"
+    echo -e "  ${YELLOW}3)${NC} ${WHITE}Update Tool${NC}     ${GRAY}- Pull Latest Version from GitHub${NC}"
+    echo -e "  ${RED}4)${NC} ${WHITE}Uninstall${NC}       ${GRAY}- Stop Service & Remove Tool${NC}"
+    echo -e "  ${GRAY}0)${NC} ${WHITE}Exit${NC}"
     echo -e "${CYAN}────────────────────────────────────────────────────────────────${NC}"
     read -p " Select an option [0-4]: " CHOICE
 
     case $CHOICE in
         1)
-            read -p "Enter UDP listening port [Default: 19999]: " PORT
-            PORT=${PORT:-19999}
-            echo -e "\n${GREEN}[+] Temporary Auto-Reflector listening on UDP $PORT (Ctrl+C to stop)...${NC}\n"
-            run_reflector "$PORT"
-            ;;
-        2)
-            install_service
+            setup_foreign_server
             read -p "Press Enter to return to menu..."
             ;;
-        3)
+        2)
             run_scanner
             echo ""
             read -p "Press Enter to return to menu..."
             ;;
-        4)
+        3)
             echo -e "${YELLOW}[*] Updating from GitHub (Current: v${VERSION})...${NC}"
-            if curl -fsSL --connect-timeout 5 "$REPO_URL" -o "$INSTALL_PATH"; then
+            if curl -fsSL --connect-timeout 5 "${REPO_URL}?t=$(date +%s)" -o "$INSTALL_PATH"; then
                 chmod +x "$INSTALL_PATH"
                 NEW_VER=$(grep -m1 '^VERSION=' "$INSTALL_PATH" | cut -d'"' -f2)
                 echo -e "${GREEN}[✓] Updated successfully to v${NEW_VER:-latest}! Restarting...${NC}"
@@ -352,6 +354,9 @@ while true; do
                 echo -e "${RED}[✘] Update failed (No international internet access). Using local offline version.${NC}"
                 sleep 2
             fi
+            ;;
+        4)
+            uninstall_tool
             ;;
         0)
             echo -e "${GRAY}Exiting SpoofIPChecker v${VERSION}.${NC}"
