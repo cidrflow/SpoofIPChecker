@@ -1,17 +1,19 @@
 #!/bin/bash
 
 # ==============================================================================
-#  SpoofIPChecker v0.1.6 - Unified Report & Auto-Clipboard Spoof Scanner
+#  SpoofIPChecker v0.1.8 - One-Click Multi-Protocol Scanner & Auto-Watchdog
 #  Repository: github.com/cidrflow/SpoofIPChecker
 # ==============================================================================
 
-VERSION="0.1.6"
+VERSION="0.1.8"
 APP_DIR="/root/SpoofIPChecker"
 SCRIPT_PATH="${APP_DIR}/sipcheck.sh"
 BIN_LINK="/usr/local/bin/sipcheck"
 REFLECTOR_PATH="${APP_DIR}/sipcheck-reflector.py"
+WATCHDOG_PATH="${APP_DIR}/sipcheck-watchdog.py"
 PROFILES_FILE="${APP_DIR}/profiles.json"
 LATEST_REPORT="${APP_DIR}/latest_report.txt"
+STATE_FILE="${APP_DIR}/.watchdog_state.json"
 REPO_URL="https://raw.githubusercontent.com/cidrflow/SpoofIPChecker/main/sipcheck.sh"
 
 RED='\033[0;31m'
@@ -35,21 +37,6 @@ print_ascii_logo() {
  ╚══════╝╚═╝╚═╝      ╚═════╝╚═╝  ╚═╝╚══════╝ ╚═════╝╚═╝  ╚═╝
 EOF
     echo -e "${NC}"
-}
-
-copy_to_clipboard() {
-    local TEXT="$1"
-    if [[ -z "$TEXT" || "$TEXT" == "NONE" ]]; then
-        return
-    fi
-    local B64
-    B64=$(printf "%s" "$TEXT" | base64 | tr -d '\n')
-    printf "\033]52;c;%s\a" "$B64"
-    if command -v xclip >/dev/null 2>&1; then
-        printf "%s" "$TEXT" | xclip -selection clipboard 2>/dev/null
-    elif command -v xsel >/dev/null 2>&1; then
-        printf "%s" "$TEXT" | xsel --clipboard --input 2>/dev/null
-    fi
 }
 
 if [[ $EUID -ne 0 ]]; then
@@ -99,12 +86,14 @@ get_network_info() {
 print_banner() {
     clear
     print_ascii_logo
-    echo -e " ${WHITE}${BOLD}SpoofIPChecker v${VERSION}${NC} ${GRAY}|${NC} ${CYAN}Asymmetric Multi-Protocol & Auto-Clipboard${NC}"
+    echo -e " ${WHITE}${BOLD}SpoofIPChecker v${VERSION}${NC} ${GRAY}|${NC} ${CYAN}One-Click Scanner, MTU Audit & Auto-Watchdog${NC}"
     get_network_info
     if systemctl is-active --quiet sipcheck-reflector.service 2>/dev/null; then
-        SVC_STATUS="${GREEN}Multi-Proto Reflector Armed${NC}"
+        SVC_STATUS="${GREEN}Reflector Armed${NC}"
+    elif systemctl is-active --quiet sipcheck-watchdog.timer 2>/dev/null; then
+        SVC_STATUS="${GREEN}Watchdog Active (6h)${NC}"
     else
-        SVC_STATUS="${YELLOW}Scanner Ready${NC}"
+        SVC_STATUS="${YELLOW}Ready${NC}"
     fi
     echo -e " ${GRAY}Interface:${NC} ${WHITE}${IFACE:-N/A}${NC}   ${GRAY}Local IP:${NC} ${GREEN}${MY_IP:-Unknown}${NC}   ${GRAY}Status:${NC} ${SVC_STATUS}"
     echo -e " ${GRAY}Directory:${NC} ${WHITE}${APP_DIR}${NC}   ${GRAY}Command:${NC} ${WHITE}${BOLD}sipcheck${NC}"
@@ -211,7 +200,12 @@ def handle_payload(raw_bytes):
         idx = raw_bytes.find(b'SIP:')
         if idx == -1:
             return
-        text = raw_bytes[idx:].decode(errors='ignore').strip('\x00\r\n ')
+        end_idx = raw_bytes.find(b'|PAD', idx)
+        if end_idx != -1:
+            raw_bytes = raw_bytes[idx:end_idx]
+        else:
+            raw_bytes = raw_bytes[idx:]
+        text = raw_bytes.decode(errors='ignore').strip('\x00\r\n ')
         parts = text.split(':')
         if len(parts) >= 5:
             token, spoof_ip, iran_ip, reply_port = parts[1], parts[2], parts[3], int(parts[4])
@@ -236,7 +230,7 @@ def udp_listener():
     s.bind(('0.0.0.0', port))
     while True:
         try:
-            data, _ = s.recvfrom(2048)
+            data, _ = s.recvfrom(4096)
             handle_payload(data)
         except Exception:
             pass
@@ -245,7 +239,7 @@ def icmp_listener():
     try:
         s = socket.socket(socket.AF_INET, socket.SOCK_RAW, socket.IPPROTO_ICMP)
         while True:
-            pkt, _ = s.recvfrom(2048)
+            pkt, _ = s.recvfrom(4096)
             ihl = (pkt[0] & 0x0F) * 4
             if len(pkt) > ihl + 8:
                 if pkt[ihl] == 8:
@@ -257,7 +251,7 @@ def tcp_raw_listener():
     try:
         s = socket.socket(socket.AF_INET, socket.SOCK_RAW, socket.IPPROTO_TCP)
         while True:
-            pkt, _ = s.recvfrom(2048)
+            pkt, _ = s.recvfrom(4096)
             ihl = (pkt[0] & 0x0F) * 4
             if len(pkt) >= ihl + 20:
                 dst_port = struct.unpack('!H', pkt[ihl+2:ihl+4])[0]
@@ -298,13 +292,260 @@ EOF
     if systemctl is-active --quiet sipcheck-reflector.service; then
         echo -e "${GREEN}[✓] Asymmetric Multi-Protocol Reflector is ARMED!${NC}"
         echo -e "\n${CYAN}┌──────────────────────────────────────────────────────────────┐${NC}"
-        echo -e "${CYAN}│${NC} ${WHITE}Foreign Server Ready (Supports Asymmetric Cross-Protocols)${NC}   ${CYAN}│${NC}"
+        echo -e "${CYAN}│${NC} ${WHITE}Foreign Server Ready (Supports MTU 1400 & Cross-Protocols)${NC}   ${CYAN}│${NC}"
         echo -e "${CYAN}│${NC} ${GRAY}IP Address:${NC} ${GREEN}${MY_IP}${NC}   ${GRAY}Port (UDP/TCP):${NC} ${GREEN}${PORT}${NC}              ${CYAN}│${NC}"
         echo -e "${CYAN}│${NC} ${GRAY}Auth Token:${NC} ${YELLOW}${SECRET_TOKEN}${NC}   ${GRAY}Tx/Rx Modes:${NC} ${WHITE}UDP / ICMP / TCP${NC}        ${CYAN}│${NC}"
         echo -e "${CYAN}└──────────────────────────────────────────────────────────────┘${NC}\n"
     else
         echo -e "${RED}[✘] Failed to start reflector service. Check: journalctl -u sipcheck-reflector.service${NC}\n"
     fi
+}
+
+install_background_watchdog() {
+    cat << 'WDEOF' > "$WATCHDOG_PATH"
+import os, sys, json, time, socket, struct, threading, subprocess
+from datetime import datetime
+
+APP_DIR = "/root/SpoofIPChecker"
+STATE_FILE = os.path.join(APP_DIR, ".watchdog_state.json")
+LATEST_REPORT = os.path.join(APP_DIR, "latest_report.txt")
+
+if not os.path.exists(STATE_FILE):
+    sys.exit(0)
+
+with open(STATE_FILE) as f:
+    st = json.load(f)
+
+dest_ip = st["dest_ip"]
+dest_port = int(st["dest_port"])
+my_ip = st["my_ip"]
+subnet = st["subnet"]
+token = st["token"]
+tx_proto = st["tx_proto"]
+rx_proto = st["rx_proto"]
+urpf_status = st["urpf_status"]
+working_combos = st["working_combos"]
+all_ips = st["all_ips"]
+gold_ips = st["gold_ips"]
+ver = st.get("version", "0.1.8")
+
+if not gold_ips or not all_ips:
+    sys.exit(0)
+
+subprocess.run(["iptables", "-I", "INPUT", "-s", dest_ip, "-j", "ACCEPT"], stderr=subprocess.DEVNULL)
+
+try:
+    udp_rx = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+    udp_rx.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+    udp_rx.bind(('0.0.0.0', 0))
+    local_port = udp_rx.getsockname()[1]
+
+    if rx_proto == 'ICMP':
+        rx_sock = socket.socket(socket.AF_INET, socket.SOCK_RAW, socket.IPPROTO_ICMP)
+    elif rx_proto == 'TCP':
+        rx_sock = socket.socket(socket.AF_INET, socket.SOCK_RAW, socket.IPPROTO_TCP)
+    else:
+        rx_sock = udp_rx
+
+    raw = socket.socket(socket.AF_INET, socket.SOCK_RAW, socket.IPPROTO_RAW)
+    raw.setsockopt(socket.IPPROTO_IP, socket.IP_HDRINCL, 1)
+
+    def checksum(msg):
+        if len(msg) % 2 == 1:
+            msg += b'\x00'
+        s = 0
+        for i in range(0, len(msg), 2):
+            w = (msg[i] << 8) + msg[i+1]
+            s += w
+        s = (s >> 16) + (s & 0xffff)
+        s += (s >> 16)
+        return ~s & 0xffff
+
+    def build_packet(src_ip, payload):
+        src_addr = socket.inet_aton(src_ip)
+        dst_addr = socket.inet_aton(dest_ip)
+        ip_ihl_ver = (4 << 4) + 5
+        if tx_proto == 'ICMP':
+            icmp_hdr = struct.pack('!BBHHH', 8, 0, 0, 12345, 1)
+            icmp_chk = checksum(icmp_hdr + payload)
+            icmp_hdr = struct.pack('!BBHHH', 8, 0, icmp_chk, 12345, 1)
+            l4_data = icmp_hdr + payload
+            ip_proto = socket.IPPROTO_ICMP
+        elif tx_proto == 'TCP':
+            tcp_len = 20 + len(payload)
+            tcp_hdr = struct.pack('!HHLLBBHHH', local_port, dest_port, 1001, 1, (5 << 4), 24, 65535, 0, 0)
+            pseudo = struct.pack('!4s4sBBH', src_addr, dst_addr, 0, socket.IPPROTO_TCP, tcp_len)
+            tcp_chk = checksum(pseudo + tcp_hdr + payload)
+            tcp_hdr = struct.pack('!HHLLBBHHH', local_port, dest_port, 1001, 1, (5 << 4), 24, 65535, tcp_chk, 0)
+            l4_data = tcp_hdr + payload
+            ip_proto = socket.IPPROTO_TCP
+        else:
+            udp_len = 8 + len(payload)
+            l4_data = struct.pack('!HHHH', local_port, dest_port, udp_len, 0) + payload
+            ip_proto = socket.IPPROTO_UDP
+        ip_tot_len = 20 + len(l4_data)
+        ip_hdr = struct.pack('!BBHHHBBH4s4s', ip_ihl_ver, 0, ip_tot_len, 54321, 0, 64, ip_proto, 0, src_addr, dst_addr)
+        ip_chk = checksum(ip_hdr)
+        ip_hdr = struct.pack('!BBHHHBBH4s4s', ip_ihl_ver, 0, ip_tot_len, 54321, 0, 64, ip_proto, ip_chk, src_addr, dst_addr)
+        return ip_hdr + l4_data
+
+    def extract_ok(pkt):
+        if rx_proto == 'UDP':
+            return pkt if pkt.startswith(b'OK:') else None
+        ihl = (pkt[0] & 0x0F) * 4
+        if rx_proto == 'ICMP' and len(pkt) > ihl + 8:
+            body = pkt[ihl+8:]
+            idx = body.find(b'OK:')
+            return body[idx:] if idx != -1 else None
+        if rx_proto == 'TCP' and len(pkt) >= ihl + 20:
+            dst_p = struct.unpack('!H', pkt[ihl+2:ihl+4])[0]
+            if dst_p == local_port:
+                doff = ((pkt[ihl+12] >> 4) & 0x0F) * 4
+                body = pkt[ihl+doff:]
+                idx = body.find(b'OK:')
+                return body[idx:] if idx != -1 else None
+        return None
+
+    def audit_ip_mtu(sip, count=15):
+        sent_times = {}
+        rtts = []
+        done = False
+
+        def rx_w():
+            rx_sock.settimeout(0.15)
+            while not done:
+                try:
+                    data, _ = rx_sock.recvfrom(4096)
+                    now = time.time()
+                    ok_data = extract_ok(data)
+                    if ok_data:
+                        parts = ok_data.decode(errors='ignore').strip('\x00\r\n ').split(':')
+                        if len(parts) == 3 and parts[0] == 'OK' and parts[1] == sip:
+                            seq = int(parts[2])
+                            if seq in sent_times:
+                                rtts.append((now - sent_times[seq]) * 1000.0)
+                except Exception:
+                    pass
+
+        t = threading.Thread(target=rx_w, daemon=True)
+        t.start()
+        for seq in range(count):
+            base_msg = f'SIP:{token}:{sip}:{my_ip}:{local_port}:{rx_proto}:{seq}|PAD'.encode()
+            pad_len = max(0, 1340 - len(base_msg))
+            payload = base_msg + (b'X' * pad_len)
+            sent_times[seq] = time.time()
+            raw.sendto(build_packet(sip, payload), (dest_ip, 0))
+            time.sleep(0.025)
+        time.sleep(0.45)
+        done = True
+        t.join(timeout=1)
+        recv = len(rtts)
+        loss = ((count - recv) / count) * 100.0
+        avg_rtt = (sum(rtts) / recv) if recv > 0 else 9999.0
+        return loss, avg_rtt, recv
+
+    healthy = []
+    needs_heal = False
+    for sip in gold_ips:
+        loss, avg_rtt, recv = audit_ip_mtu(sip)
+        if loss <= 15.0 and recv > 0:
+            healthy.append((loss, avg_rtt, recv, sip))
+        else:
+            needs_heal = True
+
+    if needs_heal:
+        candidates = [ip for ip in all_ips if ip not in [x[3] for x in healthy]]
+        for cand in candidates:
+            if len(healthy) >= 10:
+                break
+            loss, avg_rtt, recv = audit_ip_mtu(cand)
+            if loss <= 15.0 and recv > 0:
+                healthy.append((loss, avg_rtt, recv, cand))
+
+    healthy.sort(key=lambda x: (x[0], x[1]))
+    top_gold = healthy[:10]
+    new_gold_ips = [x[3] for x in top_gold]
+
+    if new_gold_ips:
+        st["gold_ips"] = new_gold_ips
+        st["last_check"] = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
+        with open(STATE_FILE, 'w') as f:
+            json.dump(st, f, indent=2)
+
+        active_label = f"{tx_proto}->{rx_proto}" if tx_proto != rx_proto else tx_proto
+        report_lines = []
+        report_lines.append("======================================================================")
+        report_lines.append(f"  SpoofIPChecker v{ver} - Comprehensive Spoofing & uRPF Audit Report")
+        report_lines.append("======================================================================")
+        report_lines.append("")
+        report_lines.append("[1. SCAN SUMMARY & METADATA]")
+        report_lines.append(f"Last Verified    : {st['last_check']} (Auto-Watchdog MTU 1400)")
+        report_lines.append(f"Iran Source IP   : {my_ip}")
+        report_lines.append(f"Scanned Subnet   : {subnet}.0/24")
+        report_lines.append(f"Foreign Target   : {dest_ip}:{dest_port}")
+        report_lines.append(f"uRPF Status      : {urpf_status}")
+        report_lines.append(f"Active Protocol  : {active_label} (All Open Paths: {', '.join(working_combos)})")
+        report_lines.append(f"Total Valid IPs  : {len(all_ips)} / 254")
+        report_lines.append("")
+        report_lines.append("[2. TOP 10 GOLD-IPs - READY FOR TUNNEL CONFIG (INLINE)]")
+        report_lines.append(",".join(new_gold_ips))
+        report_lines.append("")
+        report_lines.append("[3. TOP 10 GOLD-IPs - DETAILED STABILITY METRICS (MTU 1400)]")
+        report_lines.append(f"{'Rank':<6} {'Spoofed IP':<18} {'Protocol':<12} {'Sent':<6} {'Recv':<6} {'Loss %':<10} {'Avg Ping':<10}")
+        report_lines.append("-" * 70)
+        for rank, (loss, avg_rtt, recv, sip) in enumerate(top_gold, 1):
+            report_lines.append(f"#{rank:<5} {sip:<18} {active_label:<12} 15     {recv:<6} {loss:>5.1f}%     {avg_rtt:>6.1f} ms")
+        report_lines.append("")
+        report_lines.append("[4. ALL VALID SPOOFABLE IPs - INLINE & LIST]")
+        report_lines.append("# --- Inline Format ---")
+        report_lines.append(",".join(all_ips))
+        report_lines.append("")
+        report_lines.append("# --- Line-by-Line Format ---")
+        for ip in all_ips:
+            report_lines.append(ip)
+        report_lines.append("")
+
+        sub_rep = os.path.join(APP_DIR, f"report_{subnet}.0.txt")
+        txt_out = "\n".join(report_lines)
+        with open(LATEST_REPORT, 'w', encoding='utf-8') as f:
+            f.write(txt_out)
+        with open(sub_rep, 'w', encoding='utf-8') as f:
+            f.write(txt_out)
+
+    if rx_sock != udp_rx:
+        rx_sock.close()
+    udp_rx.close()
+    raw.close()
+finally:
+    subprocess.run(["iptables", "-D", "INPUT", "-s", dest_ip, "-j", "ACCEPT"], stderr=subprocess.DEVNULL)
+WDEOF
+
+    cat <<EOF > /etc/systemd/system/sipcheck-watchdog.service
+[Unit]
+Description=SpoofIPChecker v${VERSION} Background MTU & Health Watchdog
+After=network.target
+
+[Service]
+Type=oneshot
+WorkingDirectory=${APP_DIR}
+ExecStart=/usr/bin/python3 ${WATCHDOG_PATH}
+EOF
+
+    cat <<EOF > /etc/systemd/system/sipcheck-watchdog.timer
+[Unit]
+Description=Run SpoofIPChecker Watchdog every 6 hours
+
+[Timer]
+OnBootSec=10min
+OnUnitActiveSec=6h
+Persistent=true
+
+[Install]
+WantedBy=timers.target
+EOF
+
+    systemctl daemon-reload
+    systemctl enable --now sipcheck-watchdog.timer >/dev/null 2>&1
 }
 
 select_protocol() {
@@ -435,8 +676,8 @@ run_scanner() {
     echo -e "${CYAN}│${NC} ${WHITE}Target    :${NC} ${GREEN}$DEST_IP:$DEST_PORT (Token: $SECRET_TOKEN)${NC}"
     echo -e "${CYAN}└──────────────────────────────────────────────────────────────┘${NC}\n"
 
-    python3 - "$VERSION" "$DEST_IP" "$DEST_PORT" "$MY_IP" "$SCAN_SUBNET" "$SECRET_TOKEN" "$TX_PROTO" "$RX_PROTO" "$LATEST_REPORT" "$SUBNET_REPORT" << 'EOF'
-import socket, struct, time, threading, sys, base64
+    python3 - "$VERSION" "$DEST_IP" "$DEST_PORT" "$MY_IP" "$SCAN_SUBNET" "$SECRET_TOKEN" "$TX_PROTO" "$RX_PROTO" "$LATEST_REPORT" "$SUBNET_REPORT" "$STATE_FILE" << 'EOF'
+import socket, struct, time, threading, sys, json
 from datetime import datetime
 
 ver = sys.argv[1]
@@ -449,6 +690,7 @@ req_tx = sys.argv[7]
 req_rx = sys.argv[8]
 latest_report = sys.argv[9]
 subnet_report = sys.argv[10]
+state_file = sys.argv[11]
 
 valid_ips = set()
 done = False
@@ -553,7 +795,7 @@ def probe_pair(test_tx, test_rx):
             deadline = time.time() + 1.5
             while time.time() < deadline:
                 try:
-                    data, _ = s_rx.recvfrom(2048)
+                    data, _ = s_rx.recvfrom(4096)
                     res = extract_ok(data, test_rx)
                     if res and res.startswith(b'OK:HANDSHAKE'):
                         ok = True
@@ -624,7 +866,7 @@ elif sel_rx == 'TCP':
 else:
     rx_sock = udp_rx
 
-def send_spoof(src_ip, seq=None):
+def send_spoof(src_ip, seq=None, mtu_pad=False):
     try:
         if seq is None:
             if sel_rx == 'UDP':
@@ -632,7 +874,12 @@ def send_spoof(src_ip, seq=None):
             else:
                 payload = f'SIP:{token}:{src_ip}:{my_ip}:{local_port}:{sel_rx}'.encode()
         else:
-            payload = f'SIP:{token}:{src_ip}:{my_ip}:{local_port}:{sel_rx}:{seq}'.encode()
+            if mtu_pad:
+                base_msg = f'SIP:{token}:{src_ip}:{my_ip}:{local_port}:{sel_rx}:{seq}|PAD'.encode()
+                pad_len = max(0, 1340 - len(base_msg))
+                payload = base_msg + (b'X' * pad_len)
+            else:
+                payload = f'SIP:{token}:{src_ip}:{my_ip}:{local_port}:{sel_rx}:{seq}'.encode()
         raw.sendto(build_packet(src_ip, payload, sel_tx), (dest_ip, 0))
     except Exception:
         pass
@@ -641,7 +888,7 @@ def listener():
     rx_sock.settimeout(0.3)
     while not done:
         try:
-            data, _ = rx_sock.recvfrom(2048)
+            data, _ = rx_sock.recvfrom(4096)
             res = extract_ok(data, sel_rx)
             if res and res.startswith(b'OK:'):
                 ip_val = res.decode(errors='ignore').strip('\x00\r\n ').split(':')[1]
@@ -702,10 +949,10 @@ print(f' \033[1;37mProtocol Answered    :\033[0m \033[1;33m{active_label}\033[0m
 print(f' \033[1;37mValid Spoof IPs Found:\033[0m \033[0;32m{len(sorted_ips)} / 254\033[0m')
 
 top_gold = []
-count = 20
+count = 15
 
 if sorted_ips:
-    print(f'\n\033[1;33m[*] Auditing ALL {len(sorted_ips)} clean IPs via [{active_label}] to rank Top 10 GOLD-IPs...\033[0m')
+    print(f'\n\033[1;33m[*] Auditing ALL {len(sorted_ips)} clean IPs with MTU 1400 via [{active_label}]...\033[0m')
     total = len(sorted_ips)
     results = []
     drain_socket(rx_sock)
@@ -719,7 +966,7 @@ if sorted_ips:
             rx_sock.settimeout(0.15)
             while not b_done:
                 try:
-                    data, _ = rx_sock.recvfrom(2048)
+                    data, _ = rx_sock.recvfrom(4096)
                     now = time.time()
                     ok_data = extract_ok(data, sel_rx)
                     if ok_data:
@@ -736,7 +983,7 @@ if sorted_ips:
 
         for seq in range(count):
             sent_times[seq] = time.time()
-            send_spoof(sip, seq)
+            send_spoof(sip, seq, mtu_pad=True)
             time.sleep(0.025)
 
         time.sleep(0.45)
@@ -750,7 +997,7 @@ if sorted_ips:
 
         pct = int((idx / total) * 100)
         bar = '█' * (pct // 5) + '░' * (20 - (pct // 5))
-        sys.stdout.write(f'\r      \033[0;36m[{bar}] {pct}%\033[0m  Audited: \033[0;32m{idx}/{total}\033[0m ({sip})   ')
+        sys.stdout.write(f'\r      \033[0;36m[{bar}] {pct}%\033[0m  MTU Audited: \033[0;32m{idx}/{total}\033[0m ({sip})   ')
         sys.stdout.flush()
 
     print('\n')
@@ -773,7 +1020,6 @@ report_lines.append(f"  SpoofIPChecker v{ver} - Comprehensive Spoofing & uRPF Au
 report_lines.append("======================================================================")
 report_lines.append("")
 report_lines.append("[1. SCAN SUMMARY & METADATA]")
-report_lines.append("# اطلاعات کلی اسکن، وضعیت uRPF دیتاسنتر و پروتکل های باز تایید شده")
 report_lines.append(f"Date & Time      : {now_str}")
 report_lines.append(f"Iran Source IP   : {my_ip}")
 report_lines.append(f"Scanned Subnet   : {subnet}.0/24")
@@ -783,11 +1029,9 @@ report_lines.append(f"Active Protocol  : {active_label} (All Open Paths: {', '.j
 report_lines.append(f"Total Valid IPs  : {len(sorted_ips)} / 254")
 report_lines.append("")
 report_lines.append("[2. TOP 10 GOLD-IPs - READY FOR TUNNEL CONFIG (INLINE)]")
-report_lines.append("# رشته یک خطی ۱۰ آی پی برتر (کمترین پکت لاس و پینگ) جهت کپی مستقیم در پنل یا کانفیگ:")
 report_lines.append(gold_inline)
 report_lines.append("")
-report_lines.append("[3. TOP 10 GOLD-IPs - DETAILED STABILITY METRICS]")
-report_lines.append("# جدول جزئیات تست ۲۰ پکتی برای ۱۰ آی پی برتر:")
+report_lines.append("[3. TOP 10 GOLD-IPs - DETAILED STABILITY METRICS (MTU 1400)]")
 report_lines.append(f"{'Rank':<6} {'Spoofed IP':<18} {'Protocol':<12} {'Sent':<6} {'Recv':<6} {'Loss %':<10} {'Avg Ping':<10}")
 report_lines.append("-" * 70)
 if top_gold:
@@ -797,7 +1041,6 @@ else:
     report_lines.append("No stable GOLD-IPs found.")
 report_lines.append("")
 report_lines.append("[4. ALL VALID SPOOFABLE IPs - INLINE & LIST]")
-report_lines.append("# لیست کامل تمام آی پی های سالم پیدا شده در این ساب نت:")
 report_lines.append("# --- Inline Format ---")
 report_lines.append(",".join(sorted_ips) if sorted_ips else "NONE")
 report_lines.append("")
@@ -815,9 +1058,28 @@ with open(latest_report, 'w', encoding='utf-8') as f:
 with open(subnet_report, 'w', encoding='utf-8') as f:
     f.write(full_report_text)
 
+if gold_ips:
+    state_payload = {
+        "version": ver,
+        "dest_ip": dest_ip,
+        "dest_port": dest_port,
+        "my_ip": my_ip,
+        "subnet": subnet,
+        "token": token,
+        "tx_proto": sel_tx,
+        "rx_proto": sel_rx,
+        "urpf_status": urpf_status,
+        "working_combos": working_combos,
+        "all_ips": sorted_ips,
+        "gold_ips": gold_ips,
+        "last_check": now_str
+    }
+    with open(state_file, 'w') as f:
+        json.dump(state_payload, f, indent=2)
+
 if top_gold:
     print('\033[1;33m╔════════════════════════════════════════════════════════════════════╗\033[0m')
-    print(f'\033[1;33m║      [★] TOP 10 GOLD-IPs SELECTED (PROTO: {active_label:<12})            ║\033[0m')
+    print(f'\033[1;33m║   [★] TOP 10 GOLD-IPs (MTU 1400 | PROTO: {active_label:<12})            ║\033[0m')
     print('\033[1;33m╚════════════════════════════════════════════════════════════════════╝\033[0m')
     print(f'\033[0;36m{"Rank":<6} {"Spoofed IP":<18} {"Protocol":<12} {"Sent":<6} {"Recv":<6} {"Loss %":<10} {"Avg Ping":<10}\033[0m')
     print('\033[0;90m' + '─' * 70 + '\033[0m')
@@ -830,12 +1092,13 @@ print(f' \033[1;37mUnified Latest Report :\033[0m \033[0;32m{latest_report}\033[
 print(f' \033[1;37mSubnet Archive Report :\033[0m \033[0;36m{subnet_report}\033[0m')
 print('\033[0;36m──────────────────────────────────────────────────────────────────────\033[0m')
 if gold_ips:
-    b64_clip = base64.b64encode(gold_inline.encode()).decode()
-    sys.stdout.write(f'\033]52;c;{b64_clip}\a')
-    sys.stdout.flush()
-    print('\033[0;32m[✓] AUTO-COPIED TO YOUR CLIPBOARD! (Just press Ctrl+V in your tunnel config)\033[0m')
+    print('\n\033[1;37mCopy these GOLD-IPs:\033[0m')
     print(f'\033[1;33m{gold_inline}\033[0m')
 EOF
+
+    if [[ -s "$STATE_FILE" ]]; then
+        install_background_watchdog
+    fi
 
     if [[ "$FW_ADDED" == "1" ]]; then
         iptables -D INPUT -s "$DEST_IP" -j ACCEPT 2>/dev/null
@@ -845,10 +1108,10 @@ EOF
 uninstall_tool() {
     read -p "Are you sure you want to remove SpoofIPChecker & all its files? [y/N]: " CONFIRM
     if [[ "$CONFIRM" =~ ^[Yy]$ ]]; then
-        systemctl disable --now sipcheck-reflector.service sipcheck-reflector.socket sipcheck-web.service 2>/dev/null
-        rm -rf "$APP_DIR" "$BIN_LINK" /usr/local/bin/sipcheck-reflector.py /etc/systemd/system/sipcheck-reflector.service /etc/systemd/system/sipcheck-reflector.socket /etc/systemd/system/sipcheck-web.service
+        systemctl disable --now sipcheck-reflector.service sipcheck-reflector.socket sipcheck-watchdog.timer sipcheck-watchdog.service 2>/dev/null
+        rm -rf "$APP_DIR" "$BIN_LINK" /usr/local/bin/sipcheck-reflector.py /etc/systemd/system/sipcheck-reflector.service /etc/systemd/system/sipcheck-reflector.socket /etc/systemd/system/sipcheck-watchdog.service /etc/systemd/system/sipcheck-watchdog.timer
         systemctl daemon-reload 2>/dev/null
-        echo -e "${GREEN}[✓] SpoofIPChecker folder (${APP_DIR}) and all services completely removed.${NC}"
+        echo -e "${GREEN}[✓] SpoofIPChecker folder (${APP_DIR}) and all background services removed.${NC}"
         exit 0
     fi
 }
@@ -857,21 +1120,6 @@ if [[ $# -gt 0 ]]; then
     if [[ "$1" == "--last" || "$1" == "-l" ]]; then
         if [[ -f "$LATEST_REPORT" ]]; then
             cat "$LATEST_REPORT"
-        else
-            echo -e "${RED}[✘] No report found yet. Run a scan first.${NC}"
-        fi
-        exit 0
-    fi
-    if [[ "$1" == "--copy" || "$1" == "-c" ]]; then
-        if [[ -f "$LATEST_REPORT" ]]; then
-            GOLD_STR=$(awk '/^\[2\. TOP 10 GOLD-IPs/{flag=1; next} /^\[3\./{flag=0} flag && !/^#/ && NF' "$LATEST_REPORT" | head -n1)
-            if [[ -n "$GOLD_STR" && "$GOLD_STR" != "NONE" ]]; then
-                copy_to_clipboard "$GOLD_STR"
-                echo -e "${GREEN}[✓] Copied GOLD-IP string to clipboard:${NC}"
-                echo -e "${YELLOW}${GOLD_STR}${NC}"
-            else
-                echo -e "${RED}[✘] No GOLD-IPs found in latest report.${NC}"
-            fi
         else
             echo -e "${RED}[✘] No report found yet. Run a scan first.${NC}"
         fi
@@ -894,7 +1142,6 @@ if [[ $# -gt 0 ]]; then
             --help|-h)
                 echo "Usage: sipcheck --scan <FOREIGN_IP> [--port 19999] [--tx AUTO|UDP|ICMP|TCP] [--rx AUTO|UDP|ICMP|TCP] [--subnet 1.2.3.0/24] [--token SECRET]"
                 echo "       sipcheck --last   (View latest unified scan report)"
-                echo "       sipcheck --copy   (Auto-copy latest GOLD-IP string to clipboard)"
                 exit 0
                 ;;
             *) echo -e "${RED}[✘] Unknown flag: $1${NC}"; exit 1 ;;
@@ -911,7 +1158,7 @@ fi
 while true; do
     print_banner
     echo -e "  ${GREEN}1)${NC} ${WHITE}Foreign Server${NC}  ${GRAY}- Arm Asymmetric Multi-Proto Reflector${NC}"
-    echo -e "  ${CYAN}2)${NC} ${WHITE}Iran Server${NC}     ${GRAY}- Auto Multi-Proto Scan & Unified Report${NC}"
+    echo -e "  ${CYAN}2)${NC} ${WHITE}Iran Server${NC}     ${GRAY}- One-Click Scan, MTU 1400 & Auto-Watchdog${NC}"
     echo -e "  ${YELLOW}3)${NC} ${WHITE}Update Tool${NC}     ${GRAY}- Pull Latest Version from GitHub${NC}"
     echo -e "  ${RED}4)${NC} ${WHITE}Uninstall${NC}       ${GRAY}- Stop Services & Remove Tool Folder${NC}"
     echo -e "  ${GRAY}0)${NC} ${WHITE}Exit${NC}"
