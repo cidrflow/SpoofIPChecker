@@ -1,11 +1,11 @@
 #!/bin/bash
 
 # ==============================================================================
-#  SpoofIPChecker v0.1.3 - Asymmetric Multi-Protocol uRPF & Spoof Scanner
+#  SpoofIPChecker v0.1.4 - Asymmetric Multi-Protocol uRPF & Spoof Scanner
 #  Repository: github.com/cidrflow/SpoofIPChecker
 # ==============================================================================
 
-VERSION="0.1.3"
+VERSION="0.1.4"
 APP_DIR="/root/SpoofIPChecker"
 SCRIPT_PATH="${APP_DIR}/sipcheck.sh"
 BIN_LINK="/usr/local/bin/sipcheck"
@@ -83,7 +83,7 @@ get_network_info() {
 print_banner() {
     clear
     print_ascii_logo
-    echo -e " ${WHITE}${BOLD}SpoofIPChecker v${VERSION}${NC} ${GRAY}|${NC} ${CYAN}Symmetric & Asymmetric Multi-Protocol${NC}"
+    echo -e " ${WHITE}${BOLD}SpoofIPChecker v${VERSION}${NC} ${GRAY}|${NC} ${CYAN}Asymmetric Multi-Protocol & Anti-Drop Engine${NC}"
     get_network_info
     if systemctl is-active --quiet sipcheck-reflector.service 2>/dev/null; then
         SVC_STATUS="${GREEN}Multi-Proto Reflector Armed${NC}"
@@ -121,7 +121,10 @@ setup_foreign_server() {
         if ! iptables -C INPUT -p icmp -j ACCEPT 2>/dev/null; then
             iptables -I INPUT -p icmp -j ACCEPT 2>/dev/null
         fi
-        echo -e "${GREEN}[✓] iptables rules verified for UDP, TCP & ICMP.${NC}"
+        if ! iptables -C OUTPUT -p tcp --sport "$PORT" --tcp-flags RST RST -j DROP 2>/dev/null; then
+            iptables -I OUTPUT -p tcp --sport "$PORT" --tcp-flags RST RST -j DROP 2>/dev/null
+        fi
+        echo -e "${GREEN}[✓] iptables rules & TCP RST suppression configured.${NC}"
     fi
 
     cat << 'PYEOF' > "$REFLECTOR_PATH"
@@ -618,6 +621,15 @@ run_scanner() {
     OUT_CSV="${APP_DIR}/valid_spoof_ips_inline.txt"
     ACTIVE_PROTO_FILE="${APP_DIR}/.active_proto"
 
+    # Temporarily allow return traffic from Foreign Server in local firewall
+    FW_ADDED="0"
+    if command -v iptables >/dev/null 2>&1; then
+        if ! iptables -C INPUT -s "$DEST_IP" -j ACCEPT 2>/dev/null; then
+            iptables -I INPUT -s "$DEST_IP" -j ACCEPT 2>/dev/null
+            FW_ADDED="1"
+        fi
+    fi
+
     echo -e "\n${CYAN}┌──────────────────────────────────────────────────────────────┐${NC}"
     echo -e "${CYAN}│${NC} ${WHITE}Source IP :${NC} ${GREEN}$MY_IP${NC}   ${WHITE}Mode:${NC} ${YELLOW}${TX_PROTO} -> ${RX_PROTO}${NC}"
     echo -e "${CYAN}│${NC} ${WHITE}Scan Range:${NC} ${GREEN}${SCAN_SUBNET}.1 - ${SCAN_SUBNET}.254${NC}"
@@ -729,16 +741,16 @@ def probe_pair(test_tx, test_rx):
         s_rx = udp_rx
 
     drain_socket(s_rx)
-    s_rx.settimeout(0.4)
+    s_rx.settimeout(0.5)
     ok = False
-    for _ in range(2):
+    for _ in range(3):
         try:
             if test_rx == 'UDP':
                 hs_payload = f'SIP:{token}:HANDSHAKE:{my_ip}:{local_port}'.encode()
             else:
                 hs_payload = f'SIP:{token}:HANDSHAKE:{my_ip}:{local_port}:{test_rx}'.encode()
             raw.sendto(build_packet(my_ip, hs_payload, test_tx), (dest_ip, 0))
-            deadline = time.time() + 1.2
+            deadline = time.time() + 1.5
             while time.time() < deadline:
                 try:
                     data, _ = s_rx.recvfrom(2048)
@@ -849,7 +861,7 @@ print(f'\033[1;33m[1/3] Probing uRPF boundaries via [{active_label}] (Global & N
 probes = ['1.1.1.1', '8.8.8.8', '2.144.10.10', '5.52.10.10']
 for p in probes:
     send_spoof(p)
-    time.sleep(0.01)
+    time.sleep(0.015)
 
 for rnd in (1, 2):
     print(f'\033[1;33m[{rnd+1}/3] Sweeping {subnet}.0/24 via [{active_label}] (Pass {rnd}/2)...\033[0m')
@@ -863,7 +875,7 @@ for rnd in (1, 2):
             bar = '█' * (pct // 5) + '░' * (20 - (pct // 5))
             sys.stdout.write(f'\r      \033[0;36m[{bar}] {pct}%\033[0m  Found: \033[0;32m{len(valid_ips)}\033[0m')
             sys.stdout.flush()
-        time.sleep(0.004)
+        time.sleep(0.005)
     print()
 
 print('\033[0;90m[*] Collecting delayed packets (1.5s)...\033[0m')
@@ -906,6 +918,10 @@ EOF
 
     if [[ -s "$OUT_TXT" ]]; then
         run_burst_stability "$DEST_IP" "$DEST_PORT" "$SECRET_TOKEN" "AUTO" "AUTO"
+    fi
+
+    if [[ "$FW_ADDED" == "1" ]]; then
+        iptables -D INPUT -s "$DEST_IP" -j ACCEPT 2>/dev/null
     fi
 }
 
