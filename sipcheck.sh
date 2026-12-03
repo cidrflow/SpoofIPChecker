@@ -1,16 +1,17 @@
 #!/bin/bash
 
 # ==============================================================================
-#  SpoofIPChecker v0.2.4 - Multi-Protocol Scanner, Watchdog & Asymmetric Tunnel
+#  SpoofIPChecker v0.2.6 - Scanner, Watchdog & Asymmetric ICMP-Type0 Tunnel
 #  Repository: github.com/cidrflow/SpoofIPChecker
 # ==============================================================================
 
-VERSION="0.2.4"
+VERSION="0.2.6"
 APP_DIR="/root/SpoofIPChecker"
 SCRIPT_PATH="${APP_DIR}/sipcheck.sh"
 BIN_LINK="/usr/local/bin/sipcheck"
 REFLECTOR_PATH="${APP_DIR}/sipcheck-reflector.py"
 WATCHDOG_PATH="${APP_DIR}/sipcheck-watchdog.py"
+TUNNEL_ENGINE_PATH="${APP_DIR}/sipcheck-tunnel.py"
 TUNNEL_APPLY_PATH="${APP_DIR}/apply-tunnel.sh"
 PROFILES_FILE="${APP_DIR}/profiles.json"
 LATEST_REPORT="${APP_DIR}/latest_report.txt"
@@ -88,12 +89,12 @@ get_network_info() {
 print_banner() {
     clear
     print_ascii_logo
-    echo -e " ${WHITE}${BOLD}SpoofIPChecker v${VERSION}${NC} ${GRAY}|${NC} ${CYAN}Scanner, Watchdog & Asymmetric Tunnel${NC}"
+    echo -e " ${WHITE}${BOLD}SpoofIPChecker v${VERSION}${NC} ${GRAY}|${NC} ${CYAN}Scanner, Watchdog & Asymmetric ICMP Tunnel${NC}"
     get_network_info
     if systemctl is-active --quiet sipcheck-reflector.service 2>/dev/null; then
         SVC_STATUS="${GREEN}Reflector Armed${NC}"
     elif systemctl is-active --quiet sipcheck-tunnel.service 2>/dev/null; then
-        SVC_STATUS="${GREEN}Asymmetric Tunnel Active${NC}"
+        SVC_STATUS="${GREEN}Asymmetric ICMP Tunnel Active${NC}"
     elif systemctl is-active --quiet sipcheck-watchdog.timer 2>/dev/null; then
         SVC_STATUS="${GREEN}Watchdog Active${NC}"
     else
@@ -105,27 +106,224 @@ print_banner() {
 }
 
 build_tunnel_script() {
+    cat << 'PYTUN' > "$TUNNEL_ENGINE_PATH"
+import os, sys, fcntl, struct, socket, threading, json, random, time, signal, ipaddress
+
+APP_DIR = "/root/SpoofIPChecker"
+STATE_FILE = os.path.join(APP_DIR, ".watchdog_state.json")
+STATS_FILE = os.path.join(APP_DIR, ".tunnel_stats.json")
+
+TUNSETIFF = 0x400454ca
+IFF_TUN   = 0x0001
+IFF_NO_PI = 0x1000
+
+role = sys.argv[1]
+tun_id = int(sys.argv[2])
+
+running = True
+signal.signal(signal.SIGINT, lambda s, f: globals().update(running=False))
+signal.signal(signal.SIGTERM, lambda s, f: globals().update(running=False))
+
+tun_fd = os.open("/dev/net/tun", os.O_RDWR)
+ifr = struct.pack('16sH', b'sip-tun', IFF_TUN | IFF_NO_PI)
+fcntl.ioctl(tun_fd, TUNSETIFF, ifr)
+
+def checksum(msg):
+    if len(msg) % 2 == 1:
+        msg += b'\x00'
+    s = 0
+    for i in range(0, len(msg), 2):
+        w = (msg[i] << 8) + msg[i+1]
+        s += w
+    s = (s >> 16) + (s & 0xffff)
+    s += (s >> 16)
+    return ~s & 0xffff
+
+def build_icmp_pkt(src_ip, dst_ip_bytes, payload, seq_num):
+    src_addr = socket.inet_aton(src_ip)
+    # ICMP Type 0, Code 0 (Echo Reply - matches IPX ICMP profile)
+    icmp_hdr = struct.pack('!BBHHH', 0, 0, 0, tun_id, seq_num & 0xffff)
+    icmp_chk = checksum(icmp_hdr + payload)
+    icmp_hdr = struct.pack('!BBHHH', 0, 0, icmp_chk, tun_id, seq_num & 0xffff)
+    l4_data = icmp_hdr + payload
+    ip_tot_len = 20 + len(l4_data)
+    ip_hdr = struct.pack('!BBHHHBBH4s4s', (4 << 4) + 5, 0, ip_tot_len, random.randint(1, 65535), 0, 64, socket.IPPROTO_ICMP, 0, src_addr, dst_ip_bytes)
+    ip_chk = checksum(ip_hdr)
+    ip_hdr = struct.pack('!BBHHHBBH4s4s', (4 << 4) + 5, 0, ip_tot_len, random.randint(1, 65535), 0, 64, socket.IPPROTO_ICMP, ip_chk, src_addr, dst_ip_bytes)
+    return ip_hdr + l4_data
+
+if role == "IRAN":
+    foreign_ip = sys.argv[3]
+    dst_addr = socket.inet_aton(foreign_ip)
+
+    raw_sock = socket.socket(socket.AF_INET, socket.SOCK_RAW, socket.IPPROTO_RAW)
+    raw_sock.setsockopt(socket.IPPROTO_IP, socket.IP_HDRINCL, 1)
+
+    icmp_rx = socket.socket(socket.AF_INET, socket.SOCK_RAW, socket.IPPROTO_ICMP)
+    icmp_rx.settimeout(0.5)
+
+    gold_ips = []
+    ip_stats = {}
+    last_reload = 0
+
+    def reload_gold():
+        global gold_ips, last_reload
+        if time.time() - last_reload < 5:
+            return
+        last_reload = time.time()
+        try:
+            with open(STATE_FILE) as f:
+                loaded = json.load(f).get("gold_ips", [])
+            if loaded:
+                gold_ips = loaded
+                for ip in gold_ips:
+                    if ip not in ip_stats:
+                        ip_stats[ip] = {"pkts": 0, "bytes": 0}
+        except Exception:
+            pass
+
+    reload_gold()
+
+    def tx_loop():
+        idx = 0
+        seq = 1
+        while running:
+            try:
+                pkt = os.read(tun_fd, 2048)
+                if not pkt:
+                    continue
+                reload_gold()
+                if not gold_ips:
+                    continue
+                sip = gold_ips[idx % len(gold_ips)]
+                idx += 1
+                seq += 1
+                enc = b'IPX0' + pkt
+                raw_sock.sendto(build_icmp_pkt(sip, dst_addr, enc, seq), (foreign_ip, 0))
+                ip_stats[sip]["pkts"] += 1
+                ip_stats[sip]["bytes"] += len(pkt)
+            except Exception:
+                pass
+
+    def rx_loop():
+        while running:
+            try:
+                pkt, addr = icmp_rx.recvfrom(4096)
+                if addr[0] != foreign_ip:
+                    continue
+                ihl = (pkt[0] & 0x0F) * 4
+                if len(pkt) > ihl + 12:
+                    icmp_type, icmp_code, _, r_id, _ = struct.unpack('!BBHHH', pkt[ihl:ihl+8])
+                    if icmp_type == 0 and icmp_code == 0 and r_id == tun_id:
+                        body = pkt[ihl+8:]
+                        if body.startswith(b'IPX0'):
+                            os.write(tun_fd, body[4:])
+            except socket.timeout:
+                pass
+            except Exception:
+                pass
+
+    def stats_loop():
+        while running:
+            time.sleep(2)
+            try:
+                active_stats = {ip: ip_stats.get(ip, {"pkts": 0, "bytes": 0}) for ip in gold_ips}
+                with open(STATS_FILE, 'w') as f:
+                    json.dump(active_stats, f)
+            except Exception:
+                pass
+
+    threading.Thread(target=tx_loop, daemon=True).start()
+    threading.Thread(target=rx_loop, daemon=True).start()
+    threading.Thread(target=stats_loop, daemon=True).start()
+
+    while running:
+        time.sleep(0.5)
+
+elif role == "FOREIGN":
+    iran_subnet = ipaddress.ip_network(sys.argv[3], strict=False)
+    iran_main_ip = sys.argv[4]
+    local_main_ip = sys.argv[5]
+    dst_addr = socket.inet_aton(iran_main_ip)
+
+    raw_sock = socket.socket(socket.AF_INET, socket.SOCK_RAW, socket.IPPROTO_RAW)
+    raw_sock.setsockopt(socket.IPPROTO_IP, socket.IP_HDRINCL, 1)
+
+    icmp_rx = socket.socket(socket.AF_INET, socket.SOCK_RAW, socket.IPPROTO_ICMP)
+    icmp_rx.settimeout(0.5)
+
+    stats = {"rx_pkts": 0, "rx_bytes": 0, "tx_pkts": 0, "tx_bytes": 0}
+
+    def rx_loop():
+        while running:
+            try:
+                pkt, addr = icmp_rx.recvfrom(4096)
+                ihl = (pkt[0] & 0x0F) * 4
+                if len(pkt) > ihl + 12:
+                    icmp_type, icmp_code, _, r_id, _ = struct.unpack('!BBHHH', pkt[ihl:ihl+8])
+                    if icmp_type == 0 and icmp_code == 0 and r_id == tun_id:
+                        body = pkt[ihl+8:]
+                        if body.startswith(b'IPX0'):
+                            src_ip_obj = ipaddress.ip_address(addr[0])
+                            if src_ip_obj in iran_subnet:
+                                inner = body[4:]
+                                os.write(tun_fd, inner)
+                                stats["rx_pkts"] += 1
+                                stats["rx_bytes"] += len(inner)
+            except socket.timeout:
+                pass
+            except Exception:
+                pass
+
+    def tx_loop():
+        seq = 1
+        while running:
+            try:
+                pkt = os.read(tun_fd, 2048)
+                if pkt:
+                    seq += 1
+                    enc = b'IPX0' + pkt
+                    raw_sock.sendto(build_icmp_pkt(local_main_ip, dst_addr, enc, seq), (iran_main_ip, 0))
+                    stats["tx_pkts"] += 1
+                    stats["tx_bytes"] += len(pkt)
+            except Exception:
+                pass
+
+    def stats_loop():
+        while running:
+            time.sleep(2)
+            try:
+                with open(STATS_FILE, 'w') as f:
+                    json.dump(stats, f)
+            except Exception:
+                pass
+
+    threading.Thread(target=rx_loop, daemon=True).start()
+    threading.Thread(target=tx_loop, daemon=True).start()
+    threading.Thread(target=stats_loop, daemon=True).start()
+
+    while running:
+        time.sleep(0.5)
+PYTUN
+
     cat << 'TEOF' > "$TUNNEL_APPLY_PATH"
 #!/bin/bash
 APP_DIR="/root/SpoofIPChecker"
 TUNNEL_CONF="${APP_DIR}/tunnel.conf"
-STATE_FILE="${APP_DIR}/.watchdog_state.json"
+TUNNEL_ENGINE="${APP_DIR}/sipcheck-tunnel.py"
 
 if [[ ! -f "$TUNNEL_CONF" ]]; then
     exit 0
 fi
 
 source "$TUNNEL_CONF"
+TUN_ID=${TUN_ID:-4422}
 
-modprobe ip_gre 2>/dev/null
-modprobe ipip 2>/dev/null
 sysctl -w net.ipv4.ip_forward=1 >/dev/null 2>&1
 for f in /proc/sys/net/ipv4/conf/*/rp_filter; do
     echo 0 > "$f" 2>/dev/null
 done
 
-ip tunnel del sip-tun 2>/dev/null
-ip link del sip-tun 2>/dev/null
 iptables -t nat -D PREROUTING -j SIPCHECK_PRE 2>/dev/null
 iptables -t nat -D POSTROUTING -j SIPCHECK_POST 2>/dev/null
 iptables -t nat -F SIPCHECK_PRE 2>/dev/null
@@ -140,48 +338,16 @@ iptables -t nat -I POSTROUTING 1 -j SIPCHECK_POST
 
 IFACE=$(ip -4 route show default | awk '{print $5; exit}')
 LOCAL_MAIN_IP=$(ip -o -4 addr show dev "$IFACE" 2>/dev/null | awk '{print $4}' | cut -d/ -f1 | head -n1)
-TUN_MODE=${TUN_MODE:-GRE}
 
 if [[ "$ROLE" == "IRAN" ]]; then
-    GOLD_LIST=$(python3 -c "
-import json
-try:
-    with open('$STATE_FILE') as f:
-        print(' '.join(json.load(f).get('gold_ips', [])))
-except Exception:
-    pass
-")
-    if [[ -z "$GOLD_LIST" ]]; then
-        echo "[✘] No GOLD-IPs available for tunnel."
-        exit 1
+    if ! iptables -C INPUT -s "$FOREIGN_IP" -p icmp -j ACCEPT 2>/dev/null; then
+        iptables -I INPUT -s "$FOREIGN_IP" -p icmp -j ACCEPT 2>/dev/null
     fi
-
-    if [[ "$TUN_MODE" == "IPIP" ]]; then
-        ip tunnel add sip-tun mode ipip remote "$FOREIGN_IP" local "$LOCAL_MAIN_IP" ttl 255
-        PROTO_NUM="4"
-    else
-        ip tunnel add sip-tun mode gre remote "$FOREIGN_IP" local "$LOCAL_MAIN_IP" ttl 255
-        PROTO_NUM="47"
-    fi
-    ip link set sip-tun up mtu 1400
+    python3 "$TUNNEL_ENGINE" IRAN "$TUN_ID" "$FOREIGN_IP" &
+    ENGINE_PID=$!
+    sleep 1
+    ip link set sip-tun up mtu 1200
     ip addr add 10.200.200.1/30 dev sip-tun
-
-    iptables -t raw -D OUTPUT -p "$PROTO_NUM" -d "$FOREIGN_IP" -j NOTRACK 2>/dev/null
-    iptables -t raw -D PREROUTING -p "$PROTO_NUM" -s "$FOREIGN_IP" -j NOTRACK 2>/dev/null
-
-    read -ra IPS <<< "$GOLD_LIST"
-    TOTAL=${#IPS[@]}
-    IDX=0
-    for GIP in "${IPS[@]}"; do
-        REM=$((TOTAL - IDX))
-        if [[ $REM -gt 1 ]]; then
-            PROB=$(awk "BEGIN {printf \"%.6f\", 1/$REM}")
-            iptables -t nat -A SIPCHECK_POST -p "$PROTO_NUM" -d "$FOREIGN_IP" -m statistic --mode random --probability "$PROB" -j SNAT --to-source "$GIP"
-        else
-            iptables -t nat -A SIPCHECK_POST -p "$PROTO_NUM" -d "$FOREIGN_IP" -j SNAT --to-source "$GIP"
-        fi
-        IDX=$((IDX + 1))
-    done
 
     IFS=',' read -ra PORTS <<< "$TUNNEL_PORTS"
     for P in "${PORTS[@]}"; do
@@ -192,24 +358,17 @@ except Exception:
     done
     iptables -t nat -A SIPCHECK_POST -o sip-tun -s 10.200.200.0/30 -j RETURN
     iptables -t nat -A SIPCHECK_POST -o sip-tun -j MASQUERADE
+    wait $ENGINE_PID
 
 elif [[ "$ROLE" == "FOREIGN" ]]; then
-    if [[ "$TUN_MODE" == "IPIP" ]]; then
-        ip tunnel add sip-tun mode ipip remote "$IRAN_MAIN_IP" local "$LOCAL_MAIN_IP" ttl 255
-        PROTO_NUM="4"
-    else
-        ip tunnel add sip-tun mode gre remote "$IRAN_MAIN_IP" local "$LOCAL_MAIN_IP" ttl 255
-        PROTO_NUM="47"
+    if ! iptables -C INPUT -s "$IRAN_SUBNET" -p icmp -j ACCEPT 2>/dev/null; then
+        iptables -I INPUT -s "$IRAN_SUBNET" -p icmp -j ACCEPT 2>/dev/null
     fi
-    ip link set sip-tun up mtu 1400
+    python3 "$TUNNEL_ENGINE" FOREIGN "$TUN_ID" "$IRAN_SUBNET" "$IRAN_MAIN_IP" "$LOCAL_MAIN_IP" &
+    ENGINE_PID=$!
+    sleep 1
+    ip link set sip-tun up mtu 1200
     ip addr add 10.200.200.2/30 dev sip-tun
-
-    # Disable conntrack on outer tunnel packets so Linux GRE/IPIP driver accepts spoofed sources
-    # while still routing replies back to remote ($IRAN_MAIN_IP)
-    iptables -t raw -D PREROUTING -s "$IRAN_SUBNET" -p "$PROTO_NUM" -j NOTRACK 2>/dev/null
-    iptables -t raw -I PREROUTING -s "$IRAN_SUBNET" -p "$PROTO_NUM" -j NOTRACK 2>/dev/null
-    iptables -D INPUT -s "$IRAN_SUBNET" -p "$PROTO_NUM" -j ACCEPT 2>/dev/null
-    iptables -I INPUT -s "$IRAN_SUBNET" -p "$PROTO_NUM" -j ACCEPT 2>/dev/null
 
     IFS=',' read -ra PORTS <<< "$TUNNEL_PORTS"
     for P in "${PORTS[@]}"; do
@@ -220,20 +379,23 @@ elif [[ "$ROLE" == "FOREIGN" ]]; then
     done
     sysctl -w net.ipv4.conf.sip-tun.route_localnet=1 >/dev/null 2>&1
     iptables -t nat -A SIPCHECK_POST -o lo -j MASQUERADE
+    wait $ENGINE_PID
 fi
 TEOF
     chmod +x "$TUNNEL_APPLY_PATH"
 
     cat <<EOF > /etc/systemd/system/sipcheck-tunnel.service
 [Unit]
-Description=SpoofIPChecker v${VERSION} Asymmetric Multi-IP Tunnel
+Description=SpoofIPChecker v${VERSION} Asymmetric Multi-IP ICMP Tunnel
 After=network.target
 
 [Service]
-Type=oneshot
-RemainAfterExit=yes
+Type=simple
+WorkingDirectory=${APP_DIR}
 ExecStart=/bin/bash ${TUNNEL_APPLY_PATH}
-ExecStop=/bin/bash -c "ip tunnel del sip-tun 2>/dev/null; iptables -t nat -D PREROUTING -j SIPCHECK_PRE 2>/dev/null; iptables -t nat -D POSTROUTING -j SIPCHECK_POST 2>/dev/null; iptables -t nat -F SIPCHECK_PRE 2>/dev/null; iptables -t nat -X SIPCHECK_PRE 2>/dev/null; iptables -t nat -F SIPCHECK_POST 2>/dev/null; iptables -t nat -X SIPCHECK_POST 2>/dev/null"
+ExecStopPost=/bin/bash -c "iptables -t nat -D PREROUTING -j SIPCHECK_PRE 2>/dev/null; iptables -t nat -D POSTROUTING -j SIPCHECK_POST 2>/dev/null; iptables -t nat -F SIPCHECK_PRE 2>/dev/null; iptables -t nat -X SIPCHECK_PRE 2>/dev/null; iptables -t nat -F SIPCHECK_POST 2>/dev/null; iptables -t nat -X SIPCHECK_POST 2>/dev/null"
+Restart=always
+RestartSec=2
 
 [Install]
 WantedBy=multi-user.target
@@ -243,10 +405,11 @@ EOF
 
 show_tunnel_status() {
     source "$TUNNEL_CONF"
+    STATS_FILE="${APP_DIR}/.tunnel_stats.json"
     echo -e "\n${CYAN}╔══════════════════════════════════════════════════════════════╗${NC}"
-    echo -e "${CYAN}║         [◈] LIVE ASYMMETRIC TUNNEL & TRAFFIC STATUS          ║${NC}"
+    echo -e "${CYAN}║      [◈] LIVE ASYMMETRIC ICMP-TYPE0 TUNNEL & TRAFFIC         ║${NC}"
     echo -e "${CYAN}╚══════════════════════════════════════════════════════════════╝${NC}"
-    echo -e " ${WHITE}Role         :${NC} ${GREEN}${ROLE}${NC} (${YELLOW}${TUN_MODE:-GRE}${NC})"
+    echo -e " ${WHITE}Role         :${NC} ${GREEN}${ROLE}${NC} (${YELLOW}ICMP Type 0 | ID: ${TUN_ID:-4422} | MTU 1200${NC})"
     echo -e " ${WHITE}Active Ports :${NC} ${YELLOW}${TUNNEL_PORTS}${NC}"
 
     if [[ "$ROLE" == "IRAN" ]]; then
@@ -255,10 +418,19 @@ show_tunnel_status() {
             RTT=$(ping -c 1 -W 2 10.200.200.2 2>/dev/null | awk -F'time=' '/time=/{print $2}')
             echo -e " ${WHITE}Tunnel Link  :${NC} ${GREEN}CONNECTED (Inner Ping: ${RTT})${NC}"
         else
-            echo -e " ${WHITE}Tunnel Link  :${NC} ${RED}NO INNER PING (Datacenter may block ${TUN_MODE:-GRE} or Foreign not armed)${NC}"
+            echo -e " ${WHITE}Tunnel Link  :${NC} ${RED}WAITING FOR FOREIGN ENDPOINT${NC}"
         fi
-        echo -e "\n${CYAN}[*] Live Spoofed Tunnel Packet Counters per GOLD-IP:${NC}"
-        iptables -t nat -L SIPCHECK_POST -v -n 2>/dev/null | awk '/to:/ {for(i=1;i<=NF;i++) if($i ~ /^to:/) ip=$i; printf "    %-22s | Packets: %-8s | Bytes: %-10s\n", ip, $1, $2}'
+        echo -e "\n${CYAN}[*] Live Spoofed ICMP Packet Counters per GOLD-IP:${NC}"
+        python3 - "$STATS_FILE" << 'EOF'
+import json, sys
+try:
+    with open(sys.argv[1]) as f:
+        data = json.load(f)
+    for ip, st in data.items():
+        print(f"    {ip:<18} | Packets: {st['pkts']:<8} | Bytes: {st['bytes']:<10}")
+except Exception:
+    print("    Initializing counters...")
+EOF
     else
         echo -e " ${WHITE}Iran Subnet  :${NC} ${GREEN}${IRAN_SUBNET}${NC}"
         echo -e " ${WHITE}Iran Main IP :${NC} ${GREEN}${IRAN_MAIN_IP}${NC}"
@@ -268,8 +440,17 @@ show_tunnel_status() {
         else
             echo -e " ${WHITE}Tunnel Link  :${NC} ${YELLOW}WAITING FOR IRAN TUNNEL ENDPOINT${NC}"
         fi
-        echo -e "\n${CYAN}[*] Live Tunnel Interface Traffic (sip-tun):${NC}"
-        ip -s link show sip-tun 2>/dev/null | awk '/RX:/{getline; print "    RX Packets: " $2 " | RX Bytes: " $1} /TX:/{getline; print "    TX Packets: " $2 " | TX Bytes: " $1}'
+        echo -e "\n${CYAN}[*] Live Tunnel Traffic Counters:${NC}"
+        python3 - "$STATS_FILE" << 'EOF'
+import json, sys
+try:
+    with open(sys.argv[1]) as f:
+        st = json.load(f)
+    print(f"    RX (From Iran Spoofed) : {st.get('rx_pkts',0)} Packets | {st.get('rx_bytes',0)} Bytes")
+    print(f"    TX (Direct to Iran IP) : {st.get('tx_pkts',0)} Packets | {st.get('tx_bytes',0)} Bytes")
+except Exception:
+    print("    Initializing counters...")
+EOF
     fi
     echo -e "${CYAN}────────────────────────────────────────────────────────────────${NC}\n"
 }
@@ -278,7 +459,7 @@ setup_tunnel_menu() {
     if systemctl is-active --quiet sipcheck-tunnel.service 2>/dev/null && [[ -f "$TUNNEL_CONF" ]]; then
         show_tunnel_status
         echo -e "  ${GREEN}1)${NC} ${WHITE}Refresh Status${NC}  ${GRAY}- Test inner tunnel ping & packet counters${NC}"
-        echo -e "  ${YELLOW}2)${NC} ${WHITE}Reconfigure${NC}     ${GRAY}- Change Mode (GRE/IPIP), IP or Ports${NC}"
+        echo -e "  ${YELLOW}2)${NC} ${WHITE}Reconfigure${NC}     ${GRAY}- Change Subnet, IP or Ports${NC}"
         echo -e "  ${RED}3)${NC} ${WHITE}Stop & Remove${NC}   ${GRAY}- Disable tunnel & clean rules${NC}"
         echo -e "  ${GRAY}0)${NC} ${WHITE}Back${NC}"
         read -p "Choose action [0-3]: " T_ACT
@@ -289,7 +470,7 @@ setup_tunnel_menu() {
                 ;;
             3)
                 systemctl disable --now sipcheck-tunnel.service >/dev/null 2>&1
-                rm -f "$TUNNEL_CONF"
+                rm -f "$TUNNEL_CONF" "${APP_DIR}/.tunnel_stats.json"
                 echo -e "${GREEN}[✓] Tunnel stopped and cleaned.${NC}"
                 return
                 ;;
@@ -299,18 +480,8 @@ setup_tunnel_menu() {
         esac
     fi
 
-    echo -e "\n${CYAN}[i] Select Encapsulation Protocol (Must match on both servers):${NC}"
-    echo -e "    ${GREEN}1)${NC} ${WHITE}GRE${NC}   ${GRAY}- Standard GRE Tunnel (Default)${NC}"
-    echo -e "    ${YELLOW}2)${NC} ${WHITE}IPIP${NC}  ${GRAY}- Lightweight IP-in-IP (Use if GRE is filtered)${NC}"
-    read -p "Choose protocol [1-2, Default: 1]: " M_CHOICE
-    if [[ "$M_CHOICE" == "2" ]]; then
-        T_MODE="IPIP"
-    else
-        T_MODE="GRE"
-    fi
-
-    echo -e "\n${CYAN}[i] Select Server Role:${NC}"
-    echo -e "    ${GREEN}1)${NC} ${WHITE}Iran Server${NC}     ${GRAY}- Encapsulate & Spoof across Top 10 GOLD-IPs${NC}"
+    echo -e "\n${CYAN}[i] Select Server Role for Asymmetric Multi-IP ICMP Tunnel:${NC}"
+    echo -e "    ${GREEN}1)${NC} ${WHITE}Iran Server${NC}     ${GRAY}- Encapsulate ICMP Type 0 & Spoof across GOLD-IPs${NC}"
     echo -e "    ${CYAN}2)${NC} ${WHITE}Foreign Server${NC}  ${GRAY}- Accept Iran Spoof Subnet & route back to Iran IP${NC}"
     read -p "Choose role [1-2]: " T_ROLE
 
@@ -320,40 +491,48 @@ setup_tunnel_menu() {
             return
         fi
         read -p "Enter Foreign Server IP: " F_IP
-        read -p "Enter Tunnel Ports to forward (comma-separated): " T_PORTS
+        read -p "Enter Tunnel Session ID (1-65000) [Default: 4422]: " T_ID
+        T_ID=${T_ID:-4422}
+        read -p "Enter User Service Ports to forward (comma-separated): " T_PORTS
         if [[ -z "$F_IP" || -z "$T_PORTS" ]]; then
-            echo -e "${RED}[✘] Foreign IP and Ports are required.${NC}"
+            echo -e "${RED}[✘] Foreign IP and Service Ports are required.${NC}"
             return
         fi
         cat <<EOF > "$TUNNEL_CONF"
 ROLE="IRAN"
-TUN_MODE="${T_MODE}"
+TUN_ID="${T_ID}"
 FOREIGN_IP="${F_IP}"
 TUNNEL_PORTS="${T_PORTS}"
 EOF
         build_tunnel_script
-        systemctl enable --now sipcheck-tunnel.service >/dev/null 2>&1
-        echo -e "\n${GREEN}[✓] Iran Asymmetric ${T_MODE} Tunnel is ACTIVE!${NC}"
+        systemctl restart sipcheck-tunnel.service >/dev/null 2>&1
+        systemctl enable sipcheck-tunnel.service >/dev/null 2>&1
+        sleep 1
+        echo -e "\n${GREEN}[✓] Iran Asymmetric ICMP Tunnel is ACTIVE!${NC}"
         show_tunnel_status
 
     elif [[ "$T_ROLE" == "2" ]]; then
         read -p "Enter Iran Server Spoof Subnet (CIDR): " I_SUB
         read -p "Enter Iran Server Main IP: " I_IP
-        read -p "Enter Tunnel Ports to accept (comma-separated): " T_PORTS
+        read -p "Enter Tunnel Session ID (1-65000) [Default: 4422]: " T_ID
+        T_ID=${T_ID:-4422}
+        read -p "Enter User Service Ports to accept (comma-separated): " T_PORTS
         if [[ -z "$I_SUB" || -z "$I_IP" || -z "$T_PORTS" ]]; then
-            echo -e "${RED}[✘] Iran Spoof Subnet, Main IP and Ports are required.${NC}"
+            echo -e "${RED}[✘] Iran Spoof Subnet, Main IP and Service Ports are required.${NC}"
             return
         fi
         cat <<EOF > "$TUNNEL_CONF"
 ROLE="FOREIGN"
-TUN_MODE="${T_MODE}"
+TUN_ID="${T_ID}"
 IRAN_SUBNET="${I_SUB}"
 IRAN_MAIN_IP="${I_IP}"
 TUNNEL_PORTS="${T_PORTS}"
 EOF
         build_tunnel_script
-        systemctl enable --now sipcheck-tunnel.service >/dev/null 2>&1
-        echo -e "\n${GREEN}[✓] Foreign Asymmetric ${T_MODE} Tunnel is ACTIVE!${NC}"
+        systemctl restart sipcheck-tunnel.service >/dev/null 2>&1
+        systemctl enable sipcheck-tunnel.service >/dev/null 2>&1
+        sleep 1
+        echo -e "\n${GREEN}[✓] Foreign Asymmetric ICMP Tunnel is ACTIVE!${NC}"
         show_tunnel_status
     fi
 }
@@ -567,7 +746,6 @@ from datetime import datetime
 APP_DIR = "/root/SpoofIPChecker"
 STATE_FILE = os.path.join(APP_DIR, ".watchdog_state.json")
 LATEST_REPORT = os.path.join(APP_DIR, "latest_report.txt")
-TUNNEL_APPLY = os.path.join(APP_DIR, "apply-tunnel.sh")
 
 if not os.path.exists(STATE_FILE):
     sys.exit(0)
@@ -586,7 +764,7 @@ urpf_status = st["urpf_status"]
 working_combos = st["working_combos"]
 all_ips = st["all_ips"]
 gold_ips = st["gold_ips"]
-ver = st.get("version", "0.2.4")
+ver = st.get("version", "0.2.6")
 
 if not gold_ips or not all_ips:
     sys.exit(0)
@@ -726,8 +904,6 @@ try:
     new_gold_ips = [x[3] for x in top_gold]
 
     if new_gold_ips:
-        old_set = set(gold_ips)
-        new_set = set(new_gold_ips)
         st["gold_ips"] = new_gold_ips
         st["last_check"] = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
         with open(STATE_FILE, 'w') as f:
@@ -772,9 +948,6 @@ try:
             f.write(txt_out)
         with open(sub_rep, 'w', encoding='utf-8') as f:
             f.write(txt_out)
-
-        if old_set != new_set and os.path.exists(TUNNEL_APPLY):
-            subprocess.run(["/bin/bash", TUNNEL_APPLY], stderr=subprocess.DEVNULL)
 
     if rx_sock != udp_rx:
         rx_sock.close()
@@ -1362,9 +1535,6 @@ EOF
 
     if [[ -s "$STATE_FILE" ]]; then
         install_background_watchdog
-        if systemctl is-active --quiet sipcheck-tunnel.service 2>/dev/null; then
-            /bin/bash "$TUNNEL_APPLY_PATH" >/dev/null 2>&1
-        fi
     fi
 
     if [[ "$FW_ADDED" == "1" ]]; then
@@ -1426,7 +1596,7 @@ while true; do
     print_banner
     echo -e "  ${GREEN}1)${NC} ${WHITE}Foreign Server${NC}  ${GRAY}- Arm Asymmetric Multi-Proto Reflector${NC}"
     echo -e "  ${CYAN}2)${NC} ${WHITE}Iran Server${NC}     ${GRAY}- One-Click Scan, MTU 1400 & Auto-Watchdog${NC}"
-    echo -e "  ${BLUE}3)${NC} ${WHITE}Deploy Tunnel${NC}   ${GRAY}- Asymmetric Multi-IP Tunnel & Live Status${NC}"
+    echo -e "  ${BLUE}3)${NC} ${WHITE}Deploy Tunnel${NC}   ${GRAY}- Asymmetric Multi-IP ICMP Tunnel & Status${NC}"
     echo -e "  ${YELLOW}4)${NC} ${WHITE}Update Tool${NC}     ${GRAY}- Pull Latest Version from GitHub${NC}"
     echo -e "  ${RED}5)${NC} ${WHITE}Uninstall${NC}       ${GRAY}- Stop Services & Remove Tool Folder${NC}"
     echo -e "  ${GRAY}0)${NC} ${WHITE}Exit${NC}"
