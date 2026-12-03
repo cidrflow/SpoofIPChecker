@@ -1,11 +1,11 @@
 #!/bin/bash
 
 # ==============================================================================
-#  SpoofIPChecker v0.2.2 - Multi-Protocol Scanner, Watchdog & Asymmetric Tunnel
+#  SpoofIPChecker v0.2.3 - Multi-Protocol Scanner, Watchdog & Asymmetric Tunnel
 #  Repository: github.com/cidrflow/SpoofIPChecker
 # ==============================================================================
 
-VERSION="0.2.2"
+VERSION="0.2.3"
 APP_DIR="/root/SpoofIPChecker"
 SCRIPT_PATH="${APP_DIR}/sipcheck.sh"
 BIN_LINK="/usr/local/bin/sipcheck"
@@ -123,7 +123,6 @@ for f in /proc/sys/net/ipv4/conf/*/rp_filter; do
     echo 0 > "$f" 2>/dev/null
 done
 
-# Cleanup old interfaces and iptables rules
 ip tunnel del sip-gre 2>/dev/null
 iptables -t nat -D PREROUTING -j SIPCHECK_PRE 2>/dev/null
 iptables -t nat -D POSTROUTING -j SIPCHECK_POST 2>/dev/null
@@ -154,12 +153,10 @@ except Exception:
         exit 1
     fi
 
-    # Asymmetric GRE: Outbound encapsulated to Foreign IP, Return received on LOCAL_MAIN_IP
-    ip tunnel add sip-gre mode gre remote "$FOREIGN_IP" local "$LOCAL_MAIN_IP" ttl 255
+    ip tunnel add sip-gre mode gre remote "$FOREIGN_IP" local "$LOCAL_MAIN_IP" key 100 ttl 255
     ip link set sip-gre up mtu 1400
     ip addr add 10.200.200.1/30 dev sip-gre
 
-    # Spoof outer GRE packet source across Top 10 GOLD-IPs
     read -ra IPS <<< "$GOLD_LIST"
     TOTAL=${#IPS[@]}
     IDX=0
@@ -174,7 +171,6 @@ except Exception:
         IDX=$((IDX + 1))
     done
 
-    # Forward user traffic into GRE tunnel
     IFS=',' read -ra PORTS <<< "$TUNNEL_PORTS"
     for P in "${PORTS[@]}"; do
         P=$(echo "$P" | tr -d ' ')
@@ -185,16 +181,20 @@ except Exception:
     iptables -t nat -A SIPCHECK_POST -o sip-gre -j MASQUERADE
 
 elif [[ "$ROLE" == "FOREIGN" ]]; then
-    # Asymmetric GRE: Receive spoofed GRE from any IP, send reply directly to IRAN_REAL_IP
-    ip tunnel add sip-gre mode gre remote "$IRAN_REAL_IP" local "$LOCAL_MAIN_IP" ttl 255
+    # Use remote any + key 100 so spoofed packets from any IP in IRAN_SUBNET are accepted,
+    # and route inner return packets back to IRAN_MAIN_IP
+    ip tunnel add sip-gre mode gre local "$LOCAL_MAIN_IP" key 100 ttl 255
     ip link set sip-gre up mtu 1400
     ip addr add 10.200.200.2/30 dev sip-gre
+    ip route replace 10.200.200.1/32 via 0.0.0.0 dev sip-gre onlink 2>/dev/null
 
-    # Allow spoofed outer GRE packets into local GRE interface via raw/conntrack bypass
     iptables -t raw -D PREROUTING -p gre -j NOTRACK 2>/dev/null
     iptables -t raw -I PREROUTING -p gre -j NOTRACK 2>/dev/null
-    iptables -D INPUT -p gre -j ACCEPT 2>/dev/null
-    iptables -I INPUT -p gre -j ACCEPT 2>/dev/null
+    iptables -D INPUT -s "$IRAN_SUBNET" -p gre -j ACCEPT 2>/dev/null
+    iptables -I INPUT -s "$IRAN_SUBNET" -p gre -j ACCEPT 2>/dev/null
+
+    # Rewrite outer GRE destination back to IRAN_MAIN_IP on outbound reply
+    iptables -t nat -A SIPCHECK_POST -p gre -j SNAT --to-source "$LOCAL_MAIN_IP"
 
     IFS=',' read -ra PORTS <<< "$TUNNEL_PORTS"
     for P in "${PORTS[@]}"; do
@@ -245,7 +245,8 @@ show_tunnel_status() {
         echo -e "\n${CYAN}[*] Live Spoofed GRE Packet Counters per GOLD-IP:${NC}"
         iptables -t nat -L SIPCHECK_POST -v -n 2>/dev/null | awk '/to:/ {for(i=1;i<=NF;i++) if($i ~ /^to:/) ip=$i; printf "    %-22s | Packets: %-8s | Bytes: %-10s\n", ip, $1, $2}'
     else
-        echo -e " ${WHITE}Iran Real IP :${NC} ${GREEN}${IRAN_REAL_IP}${NC}"
+        echo -e " ${WHITE}Iran Subnet  :${NC} ${GREEN}${IRAN_SUBNET}${NC}"
+        echo -e " ${WHITE}Iran Main IP :${NC} ${GREEN}${IRAN_MAIN_IP}${NC}"
         if ping -c 1 -W 2 10.200.200.1 >/dev/null 2>&1; then
             RTT=$(ping -c 1 -W 2 10.200.200.1 2>/dev/null | awk -F'time=' '/time=/{print $2}')
             echo -e " ${WHITE}Tunnel Link  :${NC} ${GREEN}CONNECTED (Inner Ping: ${RTT})${NC}"
@@ -262,7 +263,7 @@ setup_tunnel_menu() {
     if systemctl is-active --quiet sipcheck-tunnel.service 2>/dev/null && [[ -f "$TUNNEL_CONF" ]]; then
         show_tunnel_status
         echo -e "  ${GREEN}1)${NC} ${WHITE}Refresh Status${NC}  ${GRAY}- Test inner tunnel ping & packet counters${NC}"
-        echo -e "  ${YELLOW}2)${NC} ${WHITE}Reconfigure${NC}     ${GRAY}- Change IP or Ports${NC}"
+        echo -e "  ${YELLOW}2)${NC} ${WHITE}Reconfigure${NC}     ${GRAY}- Change Subnet, IP or Ports${NC}"
         echo -e "  ${RED}3)${NC} ${WHITE}Stop & Remove${NC}   ${GRAY}- Disable tunnel & clean rules${NC}"
         echo -e "  ${GRAY}0)${NC} ${WHITE}Back${NC}"
         read -p "Choose action [0-3]: " T_ACT
@@ -285,7 +286,7 @@ setup_tunnel_menu() {
 
     echo -e "\n${CYAN}[i] Select Server Role for Asymmetric Multi-IP GRE Tunnel:${NC}"
     echo -e "    ${GREEN}1)${NC} ${WHITE}Iran Server${NC}     ${GRAY}- Encapsulate & Spoof across Top 10 GOLD-IPs${NC}"
-    echo -e "    ${CYAN}2)${NC} ${WHITE}Foreign Server${NC}  ${GRAY}- Decapsulate GRE & return directly to Iran IP${NC}"
+    echo -e "    ${CYAN}2)${NC} ${WHITE}Foreign Server${NC}  ${GRAY}- Accept Iran Spoof Subnet & route back to Iran IP${NC}"
     read -p "Choose role [1-2]: " T_ROLE
 
     if [[ "$T_ROLE" == "1" ]]; then
@@ -294,7 +295,7 @@ setup_tunnel_menu() {
             return
         fi
         read -p "Enter Foreign Server IP: " F_IP
-        read -p "Enter Tunnel Ports to forward (comma-separated, e.g. 4422,443,2053): " T_PORTS
+        read -p "Enter Tunnel Ports to forward (comma-separated): " T_PORTS
         if [[ -z "$F_IP" || -z "$T_PORTS" ]]; then
             echo -e "${RED}[✘] Foreign IP and Ports are required.${NC}"
             return
@@ -310,15 +311,17 @@ EOF
         show_tunnel_status
 
     elif [[ "$T_ROLE" == "2" ]]; then
+        read -p "Enter Iran Server Spoof Subnet (CIDR): " I_SUB
         read -p "Enter Iran Server Main IP: " I_IP
-        read -p "Enter Tunnel Ports to accept (same as Iran, e.g. 4422,443,2053): " T_PORTS
-        if [[ -z "$I_IP" || -z "$T_PORTS" ]]; then
-            echo -e "${RED}[✘] Iran Main IP and Ports are required.${NC}"
+        read -p "Enter Tunnel Ports to accept (comma-separated): " T_PORTS
+        if [[ -z "$I_SUB" || -z "$I_IP" || -z "$T_PORTS" ]]; then
+            echo -e "${RED}[✘] Iran Spoof Subnet, Main IP and Ports are required.${NC}"
             return
         fi
         cat <<EOF > "$TUNNEL_CONF"
 ROLE="FOREIGN"
-IRAN_REAL_IP="${I_IP}"
+IRAN_SUBNET="${I_SUB}"
+IRAN_MAIN_IP="${I_IP}"
 TUNNEL_PORTS="${T_PORTS}"
 EOF
         build_tunnel_script
@@ -556,7 +559,7 @@ urpf_status = st["urpf_status"]
 working_combos = st["working_combos"]
 all_ips = st["all_ips"]
 gold_ips = st["gold_ips"]
-ver = st.get("version", "0.3.0")
+ver = st.get("version", "0.2.3")
 
 if not gold_ips or not all_ips:
     sys.exit(0)
