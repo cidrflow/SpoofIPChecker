@@ -1,5 +1,11 @@
 #!/bin/bash
 
+# Install shortcut 'sipcheck' if running via curl/bash
+if [[ "$0" != "/usr/local/bin/sipcheck" ]] && [[ -f "$0" || "$0" == /dev/fd/* ]]; then
+    curl -Ls https://raw.githubusercontent.com/cidrflow/SpoofIPChecker/main/sipcheck.sh -o /usr/local/bin/sipcheck 2>/dev/null
+    chmod +x /usr/local/bin/sipcheck 2>/dev/null
+fi
+
 # Colors
 RED='\033[0;31m'
 GREEN='\033[0;32m'
@@ -15,8 +21,8 @@ fi
 
 clear
 echo -e "${CYAN}=====================================================${NC}"
-echo -e "${CYAN}          SpoofIPChecker - uRPF & IP Scanner${NC}"
-echo -e "${CYAN}           github.com/cidrflow/SpoofIPChecker${NC}"
+echo -e "${CYAN}          SpoofIPChecker - uRPF & IP Scanner         ${NC}"
+echo -e "${CYAN}           github.com/cidrflow/SpoofIPChecker        ${NC}"
 echo -e "${CYAN}=====================================================${NC}"
 echo -e "Select this server's role:"
 echo -e "  ${GREEN}1)${NC} Foreign Server (Receiver / Listener)"
@@ -40,7 +46,7 @@ case $ROLE in
         OUT_FILE="/root/valid_spoof_ips.txt"
         > "$RAW_LOG"
 
-        echo -e "\n${GREEN}[+] Listening on interface$IFACE (UDP port $PORT)...${NC}"
+        echo -e "\n${GREEN}[+] Listening on interface $IFACE (UDP port $PORT)...${NC}"
         echo -e "${YELLOW}[!] Run option 2 on your Iran server now.${NC}"
         echo -e "${YELLOW}[!] Press Ctrl+C once the scan on Iran server finishes.${NC}\n"
 
@@ -83,4 +89,42 @@ case $ROLE in
             apt-get update -qq && apt-get install -y -qq hping3
         fi
 
-        MY_IP=$(ip route get 8.8.
+        MY_IP=$(ip route get 8.8.8.8 | awk '/src/ {print $7; exit}')
+        SUBNET=$(echo "$MY_IP" | cut -d. -f1-3)
+
+        echo -e "\n${CYAN}=====================================================${NC}"
+        echo -e "Local Server IP : ${GREEN}$MY_IP${NC}"
+        echo -e "Scanning Range  : ${GREEN}${SUBNET}.1 - ${SUBNET}.254${NC}"
+        echo -e "Target Server   : ${GREEN}$DEST_IP:$DEST_PORT${NC}"
+        echo -e "${CYAN}=====================================================${NC}"
+
+        echo -e "${YELLOW}[*] Testing external IP spoofing (uRPF check)...${NC}"
+        for EXT in 1.1.1.1 8.8.8.8 5.52.10.10; do
+            timeout 0.2 hping3 -n -2 -c 1 -p "$DEST_PORT" -a "$EXT" "$DEST_IP" >/dev/null 2>&1 &
+        done
+        wait
+
+        for ROUND in 1 2; do
+            echo -e "${YELLOW}[*] Scanning local /24 subnet (Round $ROUND/2)...${NC}"
+            for i in $(seq 1 254); do
+                SRC="${SUBNET}.${i}"
+                [ "$SRC" == "$MY_IP" ] && continue
+                timeout 0.2 hping3 -n -2 -c 1 -p "$DEST_PORT" -a "$SRC" "$DEST_IP" >/dev/null 2>&1 &
+                sleep 0.008
+            done
+            wait
+        done
+
+        echo -e "\n${GREEN}[✓] Scan completed in ~4 seconds!${NC}"
+        echo -e "${YELLOW}[!] Go to your Foreign Server terminal and press Ctrl+C to view the list.${NC}"
+        ;;
+
+    0)
+        exit 0
+        ;;
+
+    *)
+        echo -e "${RED}[!] Invalid option.${NC}"
+        exit 1
+        ;;
+esac
